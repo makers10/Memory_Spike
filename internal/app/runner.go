@@ -1,5 +1,5 @@
-// Package app wires Phase 1 configuration, structured logging, bounded scheduling,
-// and snapshot collection for the memguard and memguard-agent entrypoints.
+// Package app wires configuration, structured logging, bounded scheduling,
+// snapshot collection, local SQLite persistence, baseline learning, and spike detection.
 package app
 
 import (
@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
@@ -17,6 +18,7 @@ import (
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/process"
 	"github.com/memory-spike/memguard/internal/scheduler"
+	"github.com/memory-spike/memguard/internal/storage"
 )
 
 // Run executes the MemGuard monitoring lifecycle until ctx is cancelled or -once completes.
@@ -61,21 +63,64 @@ func Run(
 	if err != nil {
 		return err
 	}
+
+	store, err := storage.NewSQLiteStore(cfg.Storage)
+	if err != nil {
+		return fmt.Errorf("init local sqlite storage: %w", err)
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			logger.Warn("sqlite close warning", "error", cerr)
+		}
+	}()
+
+	batcher := storage.NewBatchWriter(store, storage.BatchWriterOptions{
+		BatchSize:     cfg.Storage.BatchSize,
+		FlushInterval: cfg.Storage.FlushInterval,
+		Logger:        logger,
+		OnLatency:     selfCol.RecordDBWriteLatency,
+		OnError:       selfCol.IncStorageErrors,
+	})
+	learner := baseline.NewStatisticalLearner(cfg.Baseline, store)
 	detector := detection.NewStatisticalDetector(cfg.Detection, detection.Options{
-		OnLatency: selfCol.RecordDetectionLatency,
+		BaselineLookup: learner.GetBaseline,
+		OnLatency:      selfCol.RecordDetectionLatency,
 	})
 
-	if *once {
-		snap, err := snapCol.CollectSnapshot(ctx)
+	processSnapshot := func(runCtx context.Context) error {
+		snap, err := snapCol.CollectSnapshot(runCtx)
 		if err != nil {
 			return err
 		}
-		if sigs, detErr := detector.Evaluate(ctx, snap); detErr != nil {
+		for _, p := range snap.Processes {
+			if obsErr := learner.Observe(runCtx, p); obsErr != nil && runCtx.Err() == nil {
+				logger.Warn("baseline observe warning", "error", obsErr)
+			}
+		}
+		if sigs, detErr := detector.Evaluate(runCtx, snap); detErr != nil {
 			logger.Warn("detection evaluation warning", "error", detErr)
 		} else {
 			logDetectionSignals(logger, serviceName, sigs)
 		}
+		if eqErr := batcher.Enqueue(runCtx, snap); eqErr != nil {
+			logger.Warn("storage enqueue flush warning", "error", eqErr)
+		}
 		logSnapshot(logger, cfg, serviceName, snap)
+		return nil
+	}
+
+	if *once {
+		if err := processSnapshot(ctx); err != nil {
+			return err
+		}
+		flushCtx, cancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+		defer cancel()
+		if err := batcher.Close(flushCtx); err != nil {
+			logger.Warn("final batch flush warning", "error", err)
+		}
+		if err := learner.Flush(flushCtx); err != nil {
+			logger.Warn("final baseline flush warning", "error", err)
+		}
 		return nil
 	}
 
@@ -83,17 +128,20 @@ func Run(
 	if err != nil {
 		return err
 	}
-	if err := sched.Register("system_snapshot", cfg.Agent.SamplingInterval, func(jobCtx context.Context) error {
-		snap, err := snapCol.CollectSnapshot(jobCtx)
-		if err != nil {
+	if err := sched.Register("system_snapshot", cfg.Agent.SamplingInterval, processSnapshot); err != nil {
+		return err
+	}
+	if err := sched.Register("storage_flush_and_prune", cfg.Storage.FlushInterval, func(jobCtx context.Context) error {
+		if err := batcher.Flush(jobCtx); err != nil {
 			return err
 		}
-		if sigs, detErr := detector.Evaluate(jobCtx, snap); detErr != nil {
-			logger.Warn("detection evaluation warning", "error", detErr)
-		} else {
-			logDetectionSignals(logger, serviceName, sigs)
+		if err := learner.Flush(jobCtx); err != nil {
+			return err
 		}
-		logSnapshot(logger, cfg, serviceName, snap)
+		cutoff := time.Now().UTC().AddDate(0, 0, -cfg.Storage.RetentionDays)
+		if _, err := store.PruneOlderThan(jobCtx, cutoff); err != nil {
+			return err
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -129,6 +177,12 @@ func Run(
 	defer cancel()
 	if err := sched.Stop(stopCtx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	if err := batcher.Close(stopCtx); err != nil {
+		logger.Warn("shutdown batch flush warning", "error", err)
+	}
+	if err := learner.Flush(stopCtx); err != nil {
+		logger.Warn("shutdown baseline flush warning", "error", err)
 	}
 	logger.Info("monitoring stopped cleanly", "service", serviceName)
 	return nil

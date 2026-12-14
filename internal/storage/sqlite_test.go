@@ -1,0 +1,190 @@
+package storage_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/memory-spike/memguard/internal/baseline"
+	"github.com/memory-spike/memguard/internal/config"
+	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/storage"
+)
+
+func TestSQLiteStoreSnapshotsBaselinesRetentionAndWipe(t *testing.T) {
+	cfg := config.DefaultConfig().Storage
+	cfg.DatabasePath = filepath.Join(t.TempDir(), "memguard.db")
+
+	store, err := storage.NewSQLiteStore(cfg)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	snaps := []metrics.MetricSnapshot{
+		{
+			CollectedAt: t0,
+			System: metrics.SystemResourceMetrics{
+				Timestamp: t0,
+				Platform:  metrics.PlatformWindows,
+				Memory:    metrics.SystemMemoryMetrics{TotalRAMBytes: 8 * 1024 * 1024 * 1024, UsedRAMBytes: 4 * 1024 * 1024 * 1024},
+			},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity: metrics.ProcessIdentity{PID: 101, PPID: 1, Name: "app.exe", StartTime: t0.Add(-time.Hour), AppKey: "app.exe"},
+					Memory: metrics.ProcessMemoryMetrics{
+						WorkingSetBytes: metrics.Uint64Ptr(120 * 1024 * 1024),
+						PrivateBytes:    metrics.Uint64Ptr(80 * 1024 * 1024),
+						PrimaryKind:     metrics.MetricPrivateBytes,
+					},
+					CPUPercent: 4.5,
+					SampledAt:  t0,
+				},
+			},
+		},
+		{
+			CollectedAt: t0.Add(2 * time.Minute),
+			System: metrics.SystemResourceMetrics{
+				Timestamp: t0.Add(2 * time.Minute),
+				Platform:  metrics.PlatformWindows,
+				Memory:    metrics.SystemMemoryMetrics{TotalRAMBytes: 8 * 1024 * 1024 * 1024, UsedRAMBytes: 5 * 1024 * 1024 * 1024},
+			},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity: metrics.ProcessIdentity{PID: 101, PPID: 1, Name: "app.exe", StartTime: t0.Add(-time.Hour), AppKey: "app.exe"},
+					Memory: metrics.ProcessMemoryMetrics{
+						WorkingSetBytes: metrics.Uint64Ptr(130 * 1024 * 1024),
+						PrivateBytes:    metrics.Uint64Ptr(90 * 1024 * 1024),
+						PrimaryKind:     metrics.MetricPrivateBytes,
+					},
+					CPUPercent: 5.0,
+					SampledAt:  t0.Add(2 * time.Minute),
+				},
+			},
+		},
+	}
+
+	if err := store.WriteSnapshotBatch(ctx, snaps); err != nil {
+		t.Fatalf("WriteSnapshotBatch: %v", err)
+	}
+
+	procHist, err := store.QueryProcessHistory(ctx, "app.exe", t0.Add(-time.Minute), 10)
+	if err != nil || len(procHist) != 2 {
+		t.Fatalf("QueryProcessHistory len=%d err=%v", len(procHist), err)
+	}
+	// Verify distinct OS memory fields were preserved without conflation.
+	if procHist[0].Memory.RSSBytes != nil || procHist[0].Memory.PrivateBytes == nil || *procHist[0].Memory.PrivateBytes != 80*1024*1024 {
+		t.Fatalf("unexpected stored memory separation: %+v", procHist[0].Memory)
+	}
+
+	sysHist, err := store.QuerySystemHistory(ctx, t0.Add(-time.Minute), 10)
+	if err != nil || len(sysHist) != 2 {
+		t.Fatalf("QuerySystemHistory len=%d err=%v", len(sysHist), err)
+	}
+
+	// Upsert & fetch baseline (global and bucketed).
+	hour := 14
+	b := baseline.Baseline{
+		AppKey:              "app.exe",
+		MetricKind:          metrics.MetricPrivateBytes,
+		SampleCount:         120,
+		ObservationDuration: 4 * time.Hour,
+		MedianBytes:         85 * 1024 * 1024,
+		P95Bytes:            100 * 1024 * 1024,
+		ConfidenceScore:     0.85,
+		Confidence:          baseline.ConfidenceHigh,
+		TimeBucketHour:      &hour,
+		UpdatedAt:           t0,
+	}
+	if err := store.UpsertBaseline(ctx, b); err != nil {
+		t.Fatalf("UpsertBaseline: %v", err)
+	}
+	gotB, err := store.GetBaseline(ctx, "app.exe", metrics.MetricPrivateBytes, &hour)
+	if err != nil || gotB.MedianBytes != b.MedianBytes || gotB.TimeBucketHour == nil || *gotB.TimeBucketHour != hour {
+		t.Fatalf("GetBaseline: got=%+v err=%v", gotB, err)
+	}
+
+	// Retention prune older than t0+1m should drop the first snapshot's rows.
+	pruned, err := store.PruneOlderThan(ctx, t0.Add(time.Minute))
+	if err != nil || pruned != 2 {
+		t.Fatalf("expected 2 pruned rows (1 system + 1 process), got %d err=%v", pruned, err)
+	}
+	sz, err := store.DatabaseSizeBytes(ctx)
+	if err != nil || sz <= 0 {
+		t.Fatalf("DatabaseSizeBytes: sz=%d err=%v", sz, err)
+	}
+
+	// Full privacy history wipe.
+	if err := store.DeleteAllHistory(ctx); err != nil {
+		t.Fatalf("DeleteAllHistory: %v", err)
+	}
+	procAfter, _ := store.QueryProcessHistory(ctx, "app.exe", t0.Add(-time.Hour), 10)
+	if len(procAfter) != 0 {
+		t.Fatalf("expected empty process history after wipe, got %d", len(procAfter))
+	}
+	if _, err := store.GetBaseline(ctx, "app.exe", metrics.MetricPrivateBytes, &hour); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after wipe, got %v", err)
+	}
+}
+
+type flakyMetricStore struct {
+	failNext atomic.Bool
+	writes   atomic.Int32
+}
+
+func (f *flakyMetricStore) WriteSnapshotBatch(_ context.Context, snaps []metrics.MetricSnapshot) error {
+	if f.failNext.Swap(false) {
+		return errors.New("simulated sqlite busy/io error")
+	}
+	f.writes.Add(int32(len(snaps)))
+	return nil
+}
+
+func (f *flakyMetricStore) QueryProcessHistory(_ context.Context, _ string, _ time.Time, _ int) ([]metrics.ProcessMetrics, error) {
+	return nil, nil
+}
+func (f *flakyMetricStore) QuerySystemHistory(_ context.Context, _ time.Time, _ int) ([]metrics.SystemResourceMetrics, error) {
+	return nil, nil
+}
+
+func TestBatchWriterGracefulFailureRecoveryAndBound(t *testing.T) {
+	flaky := &flakyMetricStore{}
+	flaky.failNext.Store(true)
+
+	var errCount atomic.Int32
+	var latCount atomic.Int32
+	bw := storage.NewBatchWriter(flaky, storage.BatchWriterOptions{
+		BatchSize: 2,
+		MaxBuffer: 4,
+		OnLatency: func(time.Duration) { latCount.Add(1) },
+		OnError:   func() { errCount.Add(1) },
+	})
+
+	ctx := context.Background()
+	_ = bw.Enqueue(ctx, metrics.MetricSnapshot{CollectedAt: time.Now()})
+	// 2nd enqueue triggers batch flush -> fails transiently, increments errCount, re-queues.
+	if err := bw.Enqueue(ctx, metrics.MetricSnapshot{CollectedAt: time.Now()}); err == nil {
+		t.Fatalf("expected first flush to return transient error")
+	}
+	if errCount.Load() != 1 {
+		t.Fatalf("expected 1 error callback, got %d", errCount.Load())
+	}
+
+	// Next flush recovers and writes both re-queued snapshots + new snapshot.
+	_ = bw.Enqueue(ctx, metrics.MetricSnapshot{CollectedAt: time.Now()})
+	if err := bw.Close(ctx); err != nil {
+		t.Fatalf("expected graceful recovery on Close flush, got %v", err)
+	}
+	if flaky.writes.Load() != 3 {
+		t.Fatalf("expected all 3 snapshots recovered and written, got %d", flaky.writes.Load())
+	}
+	if latCount.Load() != 2 {
+		t.Fatalf("expected 2 latency observations, got %d", latCount.Load())
+	}
+}

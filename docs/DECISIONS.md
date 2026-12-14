@@ -19,3 +19,8 @@
 - **Context:** Autonomous process termination or silent telemetry creates high operational and privacy risks.
 - **Decision:** `Config.Validate()` enforces `ExcludeSelf: true`, `RequirePIDAndStartTimeMatch: true`, `ConsecutiveSamplesRequired >= 2`, `LocalOnly: true` blocking telemetry/cloud AI, and `AllowProcessTermination: false` when `ModeReadOnly` is active.
 - **Status:** Accepted (Phase 0).
+
+## ADR-005: Pure-Go Embedded SQLite (`modernc.org/sqlite`)
+- **Context:** Requiring an external SQL server, `sqlite3` CLI, or C compiler (`gcc`/CGO) adds friction on user workstations and complicates cross-platform builds.
+- **Decision:** Use `modernc.org/sqlite` (pure Go, `CGO_ENABLED=0`) via Go's standard `database/sql` interface with embedded SQL migrations (`migrations/`), WAL journaling, `0600` file permissions, and single-writer connection serialization (`SetMaxOpenConns(1)`).
+- **Status:** Accepted (Phase 4).

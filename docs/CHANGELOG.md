@@ -1,5 +1,13 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.5.0-phase4] - 2026-12-15
+### Added
+- Added embedded pure-Go SQLite persistence via `modernc.org/sqlite` (zero external SQL install or CGO required) with `migrations/0001_init.sql` and `migrations/embed.go`.
+- Implemented `storage.SQLiteStore` (`internal/storage/sqlite.go`) with WAL mode, `0600` file permissions, atomic snapshot batch inserts, distinct nullable OS memory columns, baseline persistence, incident/recommendation storage, retention pruning, and full history deletion.
+- Implemented `storage.BatchWriter` (`internal/storage/batcher.go`) with bounded buffering, latency/error telemetry hooks, and graceful recovery on transient DB failures.
+- Implemented `baseline.StatisticalLearner` (`internal/baseline/learner.go`) computing median, P75/P90/P95/P99, mean/stddev, time-of-day buckets, SQLite persistence, and strict `insufficient` confidence gating when sample count or observation duration is below minimums.
+- Wired `SQLiteStore`, `BatchWriter`, `StatisticalLearner`, and `BaselineLookup` into `internal/app/runner.go` and documented ADR-005 in `docs/DECISIONS.md`.
+
 ## [0.4.0-phase3] - 2026-12-15
 ### Added
 - Implemented `detection.StatisticalDetector` (`internal/detection/detector.go`) supporting rolling moving averages, EWMA, OLS growth rate, consecutive-sample confirmation, hysteresis anti-flapping, alert deduplication, cooldowns, recovery signals, PID-reuse tracker reset, and dead-PID eviction.
