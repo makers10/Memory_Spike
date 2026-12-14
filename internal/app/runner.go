@@ -12,6 +12,7 @@ import (
 
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
+	"github.com/memory-spike/memguard/internal/detection"
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/process"
@@ -60,11 +61,19 @@ func Run(
 	if err != nil {
 		return err
 	}
+	detector := detection.NewStatisticalDetector(cfg.Detection, detection.Options{
+		OnLatency: selfCol.RecordDetectionLatency,
+	})
 
 	if *once {
 		snap, err := snapCol.CollectSnapshot(ctx)
 		if err != nil {
 			return err
+		}
+		if sigs, detErr := detector.Evaluate(ctx, snap); detErr != nil {
+			logger.Warn("detection evaluation warning", "error", detErr)
+		} else {
+			logDetectionSignals(logger, serviceName, sigs)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -78,6 +87,11 @@ func Run(
 		snap, err := snapCol.CollectSnapshot(jobCtx)
 		if err != nil {
 			return err
+		}
+		if sigs, detErr := detector.Evaluate(jobCtx, snap); detErr != nil {
+			logger.Warn("detection evaluation warning", "error", detErr)
+		} else {
+			logDetectionSignals(logger, serviceName, sigs)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -118,6 +132,25 @@ func Run(
 	}
 	logger.Info("monitoring stopped cleanly", "service", serviceName)
 	return nil
+}
+
+func logDetectionSignals(logger *slog.Logger, serviceName string, sigs []detection.Signal) {
+	for _, sig := range sigs {
+		logger.Warn("memory detection signal",
+			"service", serviceName,
+			"pid", sig.Process.PID,
+			"app_key", sig.Process.AppKey,
+			"metric_kind", sig.MetricKind,
+			"classification", sig.Classification,
+			"recovered", sig.Recovered,
+			"current_bytes", sig.CurrentBytes,
+			"moving_avg_bytes", sig.MovingAvgBytes,
+			"ewma_bytes", sig.EWMABytes,
+			"growth_bytes_per_min", sig.GrowthBytesPerMin,
+			"consecutive_hits", sig.ConsecutiveHits,
+			"confidence", sig.Confidence,
+		)
+	}
 }
 
 func logSnapshot(logger *slog.Logger, cfg config.Config, serviceName string, snap metrics.MetricSnapshot) {

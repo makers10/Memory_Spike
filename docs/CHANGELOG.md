@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.4.0-phase3] - 2026-12-15
+### Added
+- Implemented `detection.StatisticalDetector` (`internal/detection/detector.go`) supporting rolling moving averages, EWMA, OLS growth rate, consecutive-sample confirmation, hysteresis anti-flapping, alert deduplication, cooldowns, recovery signals, PID-reuse tracker reset, and dead-PID eviction.
+- Differentiated `normal_workload`, `temporary_spike`, `sustained_high_usage`, `continuous_growth`, and `potential_memory_leak` while freezing reference adaptation during monotonic upward growth.
+- Wired `StatisticalDetector` and detection latency recording into `internal/app/runner.go`.
+- Added deterministic metric stream tests in `internal/detection/detector_test.go` covering normal variance, temporary spike + recovery, sustained plateau, gradual growth, cooldown deduplication, PID reuse, self-exclusion, and confident baseline integration.
+
 ## [0.3.0-phase2] - 2026-12-15
 ### Added
 - Implemented `internal/process` (`LiveIdentityValidator` for PID-reuse verification, `PrivacySafeAppGrouper` stripping directory paths/usernames, and `SelfProcessFilter`).

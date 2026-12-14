@@ -1,6 +1,6 @@
 # TASKS.md — Memory_Spike Development Tracker
 
-## Current Phase: Phase 2 — Process-Level Memory Monitoring & Self-Exclusion (Completed)
+## Current Phase: Phase 3 — Memory Spike Detection (Completed)
 - [x] Analyze requirements and safety invariants
 - [x] Create modular Go repository structure (`cmd/`, `internal/`, `platform/`, `configs/`, `docs/`, `tests/`, `migrations/`, `web/`, `scripts/`)
 - [x] Define canonical metric data models (`internal/metrics`) with distinct RSS/VMS/WorkingSet/PrivateBytes and PID-reuse identity
@@ -11,10 +11,9 @@
 - [x] **GATE:** User approval of Phase 0 architecture & implementation plan
 - [x] Phase 1: Repository foundation & Go system collector (`gopsutil/v4`, Windows & Linux system metrics, bounded scheduler, structured logging, self-metrics, CLI entrypoints)
 - [x] Phase 2: Process-level memory monitoring (`WorkingSet`/`PrivateBytes` on Windows, `RSS`/`VMS`/`Shared`/`Swap` on Linux, `PID+Name+StartTime` identity, privacy-safe `/proc/<pid>/comm` + `AppKey`, CPU% delta tracking, self-exclusion & bounded tracking)
+- [x] Phase 3: Memory spike detection (`StatisticalDetector` with moving average, EWMA, OLS growth slope, hysteresis, consecutive-sample confirmation, cooldown deduplication, recovery detection, PID-reuse tracker reset)
 
 ## Queued Phases (Do Not Start Without Phase Gate Completion)
-- [ ] Phase 3: Memory spike detection (MA, EWMA, hysteresis, cooldown, recovery)
-- [ ] Phase 3: Memory spike detection (MA, EWMA, hysteresis, cooldown, recovery)
 - [ ] Phase 4: Local SQLite storage, batched writes, retention & application baselines
 - [ ] Phase 5: False-positive protection & noise filtering
 - [ ] Phase 6: Investigation engine & memory leak trend analyzer
