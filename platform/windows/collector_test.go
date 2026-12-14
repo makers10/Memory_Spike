@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/platform"
 	"github.com/memory-spike/memguard/platform/windows"
@@ -62,7 +61,44 @@ func TestWindowsSystemCollectorIntegration(t *testing.T) {
 	if _, err := col.CollectSystem(cancelledCtx); err == nil {
 		t.Fatalf("expected error on cancelled context")
 	}
-	if _, err := col.CollectProcesses(ctx); err != collector.ErrNotImplemented {
-		t.Fatalf("expected ErrNotImplemented for Phase 1 process collection, got %v", err)
+
+	// Phase 2: live process collection & distinct Windows WorkingSet vs PrivateBytes metrics.
+	procs, err := col.CollectProcesses(ctx)
+	if err != nil {
+		t.Fatalf("CollectProcesses failed: %v", err)
+	}
+	if len(procs) == 0 {
+		t.Fatalf("expected at least 1 accessible process on Windows")
+	}
+
+	selfPID := int32(os.Getpid())
+	selfProc, err := col.CollectProcessByPID(ctx, selfPID)
+	if err != nil {
+		t.Fatalf("CollectProcessByPID(%d) failed: %v", selfPID, err)
+	}
+	if selfProc.Identity.PID != selfPID || selfProc.Identity.Name == "" || selfProc.Identity.StartTime.IsZero() {
+		t.Fatalf("incomplete self process identity: %+v", selfProc.Identity)
+	}
+	if selfProc.Memory.WorkingSetBytes == nil || *selfProc.Memory.WorkingSetBytes == 0 {
+		t.Fatalf("expected non-zero WorkingSetBytes on Windows")
+	}
+	if selfProc.Memory.PrivateBytes == nil || *selfProc.Memory.PrivateBytes == 0 {
+		t.Fatalf("expected non-zero PrivateBytes on Windows")
+	}
+	if selfProc.Memory.RSSBytes != nil || selfProc.Memory.VMSBytes != nil {
+		t.Fatalf("expected POSIX RSSBytes and VMSBytes to remain nil on Windows")
+	}
+	if selfProc.Memory.PrimaryKind != metrics.MetricPrivateBytes {
+		t.Fatalf("expected PrimaryKind=%s, got %s", metrics.MetricPrivateBytes, selfProc.Memory.PrimaryKind)
+	}
+
+	// Second sample exercises CPU delta tracking cleanly.
+	time.Sleep(15 * time.Millisecond)
+	if _, err := col.CollectProcessByPID(ctx, selfPID); err != nil {
+		t.Fatalf("second CollectProcessByPID(%d) failed: %v", selfPID, err)
+	}
+
+	if _, err := col.CollectProcessByPID(ctx, 9999999); err == nil {
+		t.Fatalf("expected error for non-existent PID")
 	}
 }

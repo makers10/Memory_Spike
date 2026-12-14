@@ -108,3 +108,52 @@ func TestDefaultSnapshotCollectorRecoveryAndSelfMetrics(t *testing.T) {
 		t.Fatalf("unexpected self metrics: %+v", snap.Self)
 	}
 }
+
+func TestSnapshotCollectorSelfExclusionAndBoundedTopProcesses(t *testing.T) {
+	now := time.Now().UTC()
+	plat := &fakePlatformCollector{
+		platform: metrics.PlatformWindows,
+		sysMetrics: metrics.SystemResourceMetrics{
+			Timestamp: now,
+			Platform:  metrics.PlatformWindows,
+		},
+		procMetrics: []metrics.ProcessMetrics{
+			{
+				Identity: metrics.ProcessIdentity{PID: 10, Name: `C:\Apps\Small.exe`, StartTime: now},
+				Memory:   metrics.ProcessMemoryMetrics{PrivateBytes: metrics.Uint64Ptr(10 * 1024 * 1024), PrimaryKind: metrics.MetricPrivateBytes},
+			},
+			{
+				Identity: metrics.ProcessIdentity{PID: 999, Name: "memguard.exe", StartTime: now},
+				Memory:   metrics.ProcessMemoryMetrics{PrivateBytes: metrics.Uint64Ptr(500 * 1024 * 1024), PrimaryKind: metrics.MetricPrivateBytes},
+			},
+			{
+				Identity: metrics.ProcessIdentity{PID: 20, Name: "BigWorker.exe", StartTime: now},
+				Memory:   metrics.ProcessMemoryMetrics{PrivateBytes: metrics.Uint64Ptr(200 * 1024 * 1024), PrimaryKind: metrics.MetricPrivateBytes},
+			},
+		},
+	}
+
+	sc, err := collector.NewSnapshotCollector(plat, nil, nil, collector.SnapshotOptions{
+		ExcludeSelf:         true,
+		MaxTrackedProcesses: 1,
+		IsSelf:              func(id metrics.ProcessIdentity) bool { return id.PID == 999 },
+		ResolveAppKey:       func(id metrics.ProcessIdentity) string { return id.Name + "-norm" },
+	})
+	if err != nil {
+		t.Fatalf("NewSnapshotCollector: %v", err)
+	}
+
+	snap, err := sc.CollectSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("CollectSnapshot: %v", err)
+	}
+	if len(snap.Processes) != 1 {
+		t.Fatalf("expected 1 bounded non-self process, got %d", len(snap.Processes))
+	}
+	if snap.Processes[0].Identity.PID != 20 {
+		t.Fatalf("expected highest non-self memory consumer PID 20, got %d", snap.Processes[0].Identity.PID)
+	}
+	if snap.Processes[0].Identity.AppKey != "BigWorker.exe-norm" {
+		t.Fatalf("expected resolved AppKey, got %q", snap.Processes[0].Identity.AppKey)
+	}
+}

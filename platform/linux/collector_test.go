@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/platform"
 	"github.com/memory-spike/memguard/platform/linux"
@@ -60,7 +59,37 @@ func TestLinuxSystemCollectorIntegration(t *testing.T) {
 	if _, err := col.CollectSystem(cancelledCtx); err == nil {
 		t.Fatalf("expected error on cancelled context")
 	}
-	if _, err := col.CollectProcesses(ctx); err != collector.ErrNotImplemented {
-		t.Fatalf("expected ErrNotImplemented for Phase 1 process collection, got %v", err)
+
+	// Phase 2: live process collection & distinct Linux RSS/VMS metrics.
+	procs, err := col.CollectProcesses(ctx)
+	if err != nil {
+		t.Fatalf("CollectProcesses failed: %v", err)
+	}
+	if len(procs) == 0 {
+		t.Fatalf("expected at least 1 accessible process on Linux")
+	}
+
+	selfPID := int32(os.Getpid())
+	selfProc, err := col.CollectProcessByPID(ctx, selfPID)
+	if err != nil {
+		t.Fatalf("CollectProcessByPID(%d) failed: %v", selfPID, err)
+	}
+	if selfProc.Identity.PID != selfPID || selfProc.Identity.Name == "" || selfProc.Identity.StartTime.IsZero() {
+		t.Fatalf("incomplete self process identity: %+v", selfProc.Identity)
+	}
+	if selfProc.Memory.RSSBytes == nil || *selfProc.Memory.RSSBytes == 0 {
+		t.Fatalf("expected non-zero RSSBytes on Linux")
+	}
+	if selfProc.Memory.VMSBytes == nil || *selfProc.Memory.VMSBytes == 0 {
+		t.Fatalf("expected non-zero VMSBytes on Linux")
+	}
+	if selfProc.Memory.WorkingSetBytes != nil {
+		t.Fatalf("expected WorkingSetBytes to remain nil on Linux")
+	}
+	if selfProc.Memory.PrimaryKind != metrics.MetricRSS {
+		t.Fatalf("expected PrimaryKind=%s, got %s", metrics.MetricRSS, selfProc.Memory.PrimaryKind)
+	}
+	if _, err := col.CollectProcessByPID(ctx, 9999999); err == nil {
+		t.Fatalf("expected error for non-existent PID")
 	}
 }

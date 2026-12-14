@@ -14,6 +14,7 @@ import (
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/process"
 	"github.com/memory-spike/memguard/internal/scheduler"
 )
 
@@ -48,7 +49,14 @@ func Run(
 
 	logger := logging.NewLogger(cfg.Logging, stdout)
 	selfCol := collector.NewRuntimeSelfCollector(selfProbe)
-	snapCol, err := collector.NewDefaultSnapshotCollector(plat, selfCol, logger)
+	selfFilter := process.NewSelfProcessFilter(0)
+	appGrouper := process.NewPrivacySafeAppGrouper()
+	snapCol, err := collector.NewSnapshotCollector(plat, selfCol, logger, collector.SnapshotOptions{
+		ExcludeSelf:         cfg.Agent.ExcludeSelf,
+		MaxTrackedProcesses: cfg.Detection.MaxTrackedProcesses,
+		IsSelf:              selfFilter.IsSelf,
+		ResolveAppKey:       appGrouper.ResolveAppKey,
+	})
 	if err != nil {
 		return err
 	}

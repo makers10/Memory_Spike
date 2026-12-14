@@ -1,5 +1,13 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.3.0-phase2] - 2026-12-15
+### Added
+- Implemented `internal/process` (`LiveIdentityValidator` for PID-reuse verification, `PrivacySafeAppGrouper` stripping directory paths/usernames, and `SelfProcessFilter`).
+- Implemented `platform/internal/sysprobe/process.go` with bounded `(PID, StartTime)` CPU% delta tracking, pruned dead-PID cache, and resilient per-process error skipping.
+- Implemented Windows process collection (`WorkingSetBytes` + `PrivateBytes`, `PrimaryKind=private_bytes`) in `platform/windows` and Linux process collection (`/proc/<pid>/comm` privacy-safe naming, `RSSBytes`, `VMSBytes`, `SharedBytes`, `SwapBytes`, `PrimaryKind=rss_bytes`) in `platform/linux`.
+- Updated `internal/collector/snapshot.go` and `internal/app/runner.go` to normalize `AppKey`, exclude MemGuard's own process from downstream incident feeds, and cap tracked processes to `MaxTrackedProcesses` by primary memory descending.
+- Added unit and live process integration tests across `internal/process`, `internal/collector`, `platform/windows`, and `platform/linux`.
+
 ## [0.2.0-phase1] - 2026-12-14
 ### Added
 - Added `github.com/shirou/gopsutil/v4` dependency for cross-platform system metrics.
