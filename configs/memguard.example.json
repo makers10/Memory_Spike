@@ -1,0 +1,70 @@
+{
+  "agent": {
+    "node_name": "local-host",
+    "sampling_interval": 10000000000,
+    "self_monitor_interval": 30000000000,
+    "max_concurrent_workers": 4,
+    "shutdown_timeout": 10000000000,
+    "exclude_self": true
+  },
+  "detection": {
+    "moving_average_window": 12,
+    "ewma_alpha": 0.25,
+    "consecutive_samples_required": 3,
+    "hysteresis_percent": 10.0,
+    "alert_cooldown": 900000000000,
+    "recovery_samples_required": 3,
+    "sustained_high_duration": 600000000000,
+    "system_pressure_threshold_pct": 85.0,
+    "process_spike_z_score": 2.5,
+    "max_tracked_processes": 500
+  },
+  "baseline": {
+    "min_observation_duration": 7200000000000,
+    "min_sample_count": 60,
+    "high_confidence_samples": 360,
+    "high_confidence_duration": 86400000000000,
+    "time_bucket_minutes": 60,
+    "percentiles": [50, 75, 90, 95, 99],
+    "confidence_threshold_low": 0.4,
+    "confidence_threshold_high": 0.8
+  },
+  "storage": {
+    "driver": "sqlite",
+    "database_path": "./data/memguard.db",
+    "batch_size": 50,
+    "flush_interval": 15000000000,
+    "retention_days": 30,
+    "max_database_size_mb": 512
+  },
+  "privacy": {
+    "local_only": true,
+    "telemetry_enabled": false,
+    "collect_command_line_args": false,
+    "collect_sensitive_paths": false,
+    "redact_usernames": true,
+    "cloud_ai_enabled": false
+  },
+  "approval": {
+    "mode": "read_only",
+    "allow_process_termination": false,
+    "approval_ttl": 300000000000,
+    "require_pid_and_start_time_match": true,
+    "audit_log_path": "./data/memguard-audit.jsonl"
+  },
+  "api": {
+    "enabled": true,
+    "listen_address": "127.0.0.1:8787",
+    "require_auth_token": true,
+    "read_only": true
+  },
+  "logging": {
+    "level": "info",
+    "format": "json"
+  },
+  "observability": {
+    "self_metrics_enabled": true,
+    "max_self_memory_mb": 128,
+    "max_self_cpu_percent": 5.0
+  }
+}

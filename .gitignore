@@ -1,0 +1,18 @@
+# Runtime data & local databases
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.jsonl
+
+# Build artifacts & test binaries
+*.exe
+*.bin
+*.test
+*.out
+dist/
+
+# Environment & secrets
+.env
+.env.*
