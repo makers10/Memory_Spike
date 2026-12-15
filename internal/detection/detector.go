@@ -27,6 +27,7 @@ type Options struct {
 	MinNoiseFloorBytes uint64
 	MinRelativeJump    float64
 	MinGrowthSlopeBpm  float64
+	MinLeakObservation time.Duration
 	OnLatency          func(time.Duration)
 }
 
@@ -38,6 +39,7 @@ type samplePoint struct {
 type processState struct {
 	identity        metrics.ProcessIdentity
 	metricKind      metrics.MemoryMetricKind
+	firstSeenAt     time.Time
 	history         []samplePoint
 	ewma            float64
 	hasEWMA         bool
@@ -138,13 +140,18 @@ func (d *StatisticalDetector) ResetProcess(identity metrics.ProcessIdentity) {
 	}
 }
 
-func (d *StatisticalDetector) getOrResetTrackerLocked(proc metrics.ProcessMetrics, _ time.Time) *processState {
+func (d *StatisticalDetector) getOrResetTrackerLocked(proc metrics.ProcessMetrics, now time.Time) *processState {
 	st, exists := d.trackers[proc.Identity.PID]
 	if !exists || !st.identity.Matches(proc.Identity) || st.metricKind != proc.Memory.PrimaryKind {
+		ts := proc.SampledAt
+		if ts.IsZero() {
+			ts = now
+		}
 		// PID reuse or new process instance: start with a clean tracker.
 		st = &processState{
-			identity:   proc.Identity,
-			metricKind: proc.Memory.PrimaryKind,
+			identity:    proc.Identity,
+			metricKind:  proc.Memory.PrimaryKind,
+			firstSeenAt: ts,
 		}
 		d.trackers[proc.Identity.PID] = st
 	}
@@ -349,8 +356,13 @@ func (d *StatisticalDetector) classifyAnomaly(
 
 	isGrowing := slopeBpm >= d.opts.MinGrowthSlopeBpm && monoRatio >= 0.70
 	sustained := elevatedDur >= d.cfg.SustainedHighDuration || st.consecutiveHits >= d.cfg.ConsecutiveSamplesRequired*2
+	obsSpan := time.Duration(0)
+	if !st.firstSeenAt.IsZero() && now.After(st.firstSeenAt) {
+		obsSpan = now.Sub(st.firstSeenAt)
+	}
+	leakSpanOK := d.opts.MinLeakObservation <= 0 || obsSpan >= d.opts.MinLeakObservation
 
-	if isGrowing && sustained && monoRatio >= 0.80 {
+	if isGrowing && sustained && monoRatio >= 0.80 && leakSpanOK {
 		return ClassPotentialLeak
 	}
 	if isGrowing {

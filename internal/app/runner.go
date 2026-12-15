@@ -82,10 +82,13 @@ func Run(
 		OnError:       selfCol.IncStorageErrors,
 	})
 	learner := baseline.NewStatisticalLearner(cfg.Baseline, store)
-	detector := detection.NewStatisticalDetector(cfg.Detection, detection.Options{
-		BaselineLookup: learner.GetBaseline,
-		OnLatency:      selfCol.RecordDetectionLatency,
+	guardCfg := detection.DefaultGuardConfig(cfg.Detection)
+	rawDetector := detection.NewStatisticalDetector(cfg.Detection, detection.Options{
+		BaselineLookup:     learner.GetBaseline,
+		MinLeakObservation: guardCfg.MinObservationDurationForLeak,
+		OnLatency:          selfCol.RecordDetectionLatency,
 	})
+	detector := detection.NewFalsePositiveGuard(rawDetector, guardCfg)
 
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)

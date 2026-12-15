@@ -1,5 +1,11 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.6.0-phase5] - 2026-12-15
+### Added
+- Implemented `detection.FalsePositiveGuard` (`internal/detection/guard.go`) enforcing startup warm-up grace (with critical host-pressure override), confident-baseline P99 tolerance for high static usage, GC/reclaim sawtooth oscillation damping, premature leak demotion when observation span or baseline confidence is insufficient, minimum confidence gating, and orphan-recovery suppression.
+- Added `SuppressionStats` counters for observability and wired `FalsePositiveGuard` into `internal/app/runner.go`.
+- Added deterministic false-positive and false-negative tests in `internal/detection/guard_test.go`.
+
 ## [0.5.0-phase4] - 2026-12-15
 ### Added
 - Added embedded pure-Go SQLite persistence via `modernc.org/sqlite` (zero external SQL install or CGO required) with `migrations/0001_init.sql` and `migrations/embed.go`.
