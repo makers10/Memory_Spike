@@ -23,6 +23,8 @@ import (
 	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/prediction"
+	"github.com/memory-spike/memguard/internal/privacy"
 	"github.com/memory-spike/memguard/internal/process"
 	"github.com/memory-spike/memguard/internal/recommendation"
 	"github.com/memory-spike/memguard/internal/scheduler"
@@ -132,6 +134,12 @@ func Run(
 	var latestSnap metrics.MetricSnapshot
 	var hasSnap bool
 
+	privacyPolicy := privacy.NewPolicy(cfg.Privacy)
+	predictor := prediction.NewTrendPredictor(prediction.DefaultConfig())
+	if !privacyPolicy.IsLocalOnly() {
+		logger.Warn("privacy local_only is disabled; external features remain advisory only")
+	}
+
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)
 		if err != nil {
@@ -146,6 +154,9 @@ func Run(
 				logger.Warn("baseline observe warning", "error", obsErr)
 			}
 		}
+		if predObsErr := predictor.ObserveSnapshot(runCtx, snap); predObsErr != nil && runCtx.Err() == nil {
+			logger.Warn("prediction observe warning", "error", predObsErr)
+		}
 		if eqErr := batcher.Enqueue(runCtx, snap); eqErr != nil {
 			logger.Warn("storage enqueue flush warning", "error", eqErr)
 		}
@@ -154,7 +165,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -292,6 +303,7 @@ func investigateRecommendAndAlert(
 	store *storage.SQLiteStore,
 	inv investigation.Investigator,
 	la analyzer.LeakAnalyzer,
+	predEngine prediction.Predictor,
 	recBuilder recommendation.Recommender,
 	alertMgr alerting.Manager,
 	gateway approval.Gateway,
@@ -322,7 +334,13 @@ func investigateRecommendAndAlert(
 		if saveErr := store.SaveInvestigation(ctx, rep); saveErr != nil {
 			logger.Warn("save investigation warning", "incident_id", rep.IncidentID, "error", saveErr)
 		}
-		rec, recErr := recBuilder.Build(ctx, rep, assess, nil)
+		var predPtr *prediction.MemoryPrediction
+		if predEngine != nil {
+			if pVal, pErr := predEngine.PredictProcess(ctx, sig.Process, 15*time.Minute); pErr == nil {
+				predPtr = &pVal
+			}
+		}
+		rec, recErr := recBuilder.Build(ctx, rep, assess, predPtr)
 		if recErr != nil {
 			logger.Warn("recommendation build warning", "incident_id", rep.IncidentID, "error", recErr)
 			continue

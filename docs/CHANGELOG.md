@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.0-phase10] - 2026-12-15
+### Added
+- Implemented `prediction.TrendPredictor` (`internal/prediction/predictor.go`) providing short-term process and system-pressure trend forecasts with confidence intervals, insufficient-history uncertainty gating (`RiskUncertain`), and realized prediction error tracking (`RecordOutcome`, `ErrorStats`).
+- Implemented `privacy.Policy`, `StrictRedactor`, and `GuardedAIClient` (`internal/privacy/policy.go`) blocking external network/AI calls in `local_only` mode and scrubbing Windows/POSIX user paths, bearer tokens, and secret parameters.
+- Wired `TrendPredictor` and `privacy.Policy` into `internal/app/runner.go`.
+- Added cross-platform verification scripts (`scripts/verify.ps1`, `scripts/verify.sh`), unit tests (`internal/prediction/predictor_test.go`, `internal/privacy/policy_test.go`), and updated `TASKS.md` and `docs/CHANGELOG.md`.
+
 ## [0.10.0-phase9] - 2026-12-15
 ### Added
 - Implemented `api.LocalServer` (`internal/api/server.go`) with constant-time bearer-token authentication, security headers, strict JSON input validation (`MaxBytesReader`, `DisallowUnknownFields`), `api.read_only` enforcement, health/snapshot/alerts/incidents/approvals/audit endpoints, and user history deletion.
