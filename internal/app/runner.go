@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/memory-spike/memguard/internal/analyzer"
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
+	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/process"
@@ -89,6 +91,11 @@ func Run(
 		OnLatency:          selfCol.RecordDetectionLatency,
 	})
 	detector := detection.NewFalsePositiveGuard(rawDetector, guardCfg)
+	investigator := investigation.NewEvidenceInvestigator(investigation.Options{
+		HistoryLookup: store.QueryProcessHistory,
+		HighPressure:  cfg.Detection.SystemPressureThresholdPct,
+	})
+	leakAnalyzer := analyzer.NewTrendLeakAnalyzer(analyzer.DefaultConfig())
 
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)
@@ -100,13 +107,15 @@ func Run(
 				logger.Warn("baseline observe warning", "error", obsErr)
 			}
 		}
-		if sigs, detErr := detector.Evaluate(runCtx, snap); detErr != nil {
-			logger.Warn("detection evaluation warning", "error", detErr)
-		} else {
-			logDetectionSignals(logger, serviceName, sigs)
-		}
 		if eqErr := batcher.Enqueue(runCtx, snap); eqErr != nil {
 			logger.Warn("storage enqueue flush warning", "error", eqErr)
+		}
+		if sigs, detErr := detector.Evaluate(runCtx, snap); detErr != nil {
+			logger.Warn("detection evaluation warning", "error", detErr)
+		} else if len(sigs) > 0 {
+			logDetectionSignals(logger, serviceName, sigs)
+			_ = batcher.Flush(runCtx)
+			investigateAndPersist(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -189,6 +198,47 @@ func Run(
 	}
 	logger.Info("monitoring stopped cleanly", "service", serviceName)
 	return nil
+}
+
+func investigateAndPersist(
+	ctx context.Context,
+	logger *slog.Logger,
+	serviceName string,
+	sigs []detection.Signal,
+	snap metrics.MetricSnapshot,
+	store *storage.SQLiteStore,
+	inv investigation.Investigator,
+	la analyzer.LeakAnalyzer,
+) {
+	for _, sig := range sigs {
+		if sig.Recovered {
+			continue
+		}
+		rep, err := inv.Investigate(ctx, sig, snap)
+		if err != nil {
+			logger.Warn("investigation warning", "pid", sig.Process.PID, "error", err)
+			continue
+		}
+		hist, _ := store.QueryProcessHistory(ctx, sig.Process.AppKey, rep.CreatedAt.Add(-30*time.Minute), 500)
+		assess, assessErr := la.Analyze(ctx, rep, hist)
+		if assessErr != nil {
+			logger.Warn("leak analysis warning", "incident_id", rep.IncidentID, "error", assessErr)
+		}
+		if saveErr := store.SaveInvestigation(ctx, rep); saveErr != nil {
+			logger.Warn("save investigation warning", "incident_id", rep.IncidentID, "error", saveErr)
+		}
+		logger.Info("investigation completed",
+			"service", serviceName,
+			"incident_id", rep.IncidentID,
+			"pid", sig.Process.PID,
+			"app_key", sig.Process.AppKey,
+			"facts", len(rep.Facts),
+			"hypotheses", len(rep.Hypotheses),
+			"insufficient_data", rep.InsufficientData,
+			"leak_verdict", assess.Verdict,
+			"leak_confidence", assess.Confidence,
+		)
+	}
 }
 
 func logDetectionSignals(logger *slog.Logger, serviceName string, sigs []detection.Signal) {

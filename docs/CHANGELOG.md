@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.7.0-phase6] - 2026-12-15
+### Added
+- Implemented `investigation.EvidenceInvestigator` (`internal/investigation/investigator.go`) gathering verifiable OS/process/baseline/lineage/swap/pressure facts and bounded, uncertainty-aware hypotheses without inventing root causes.
+- Implemented `analyzer.TrendLeakAnalyzer` (`internal/analyzer/leak_analyzer.go`) enforcing PID-identity matching, distinct metric-kind filtering, and the 4 permitted verdicts (`no_evidence_detected`, `insufficient_evidence`, `possible_memory_leak`, `strong_evidence_of_sustained_memory_growth`) with explicit OS-metric limitations.
+- Wired investigation, leak analysis, and SQLite incident persistence into `internal/app/runner.go`.
+- Added unit tests in `internal/investigation/investigator_test.go` and `internal/analyzer/leak_analyzer_test.go`; updated `TASKS.md` and `docs/CHANGELOG.md`.
+
 ## [0.6.0-phase5] - 2026-12-15
 ### Added
 - Implemented `detection.FalsePositiveGuard` (`internal/detection/guard.go`) enforcing startup warm-up grace (with critical host-pressure override), confident-baseline P99 tolerance for high static usage, GC/reclaim sawtooth oscillation damping, premature leak demotion when observation span or baseline confidence is insufficient, minimum confidence gating, and orphan-recovery suppression.

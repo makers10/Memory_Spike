@@ -1,6 +1,6 @@
 # TASKS.md — Memory_Spike Development Tracker
 
-## Current Phase: Phase 5 — False-Positive Protection & Noise Filtering (Completed)
+## Current Phase: Phase 6 — Investigation Engine & Memory Leak Trend Analyzer (Completed)
 - [x] Analyze requirements and safety invariants
 - [x] Create modular Go repository structure (`cmd/`, `internal/`, `platform/`, `configs/`, `docs/`, `tests/`, `migrations/`, `web/`, `scripts/`)
 - [x] Define canonical metric data models (`internal/metrics`) with distinct RSS/VMS/WorkingSet/PrivateBytes and PID-reuse identity
@@ -14,9 +14,9 @@
 - [x] Phase 3: Memory spike detection (`StatisticalDetector` with moving average, EWMA, OLS growth slope, hysteresis, consecutive-sample confirmation, cooldown deduplication, recovery detection, PID-reuse tracker reset)
 - [x] Phase 4: Local embedded SQLite storage (`modernc.org/sqlite`, zero external SQL/CGO), batched writes, retention pruning, full history wipe, and confidence-gated historical baselines (`internal/baseline`)
 - [x] Phase 5: False-positive protection & noise filtering (`FalsePositiveGuard` with startup grace, critical-pressure override, baseline P99 tolerance, GC sawtooth damping, premature leak demotion, orphan-recovery suppression, and suppression stats)
+- [x] Phase 6: Investigation engine (`EvidenceInvestigator`) and conservative memory leak trend analyzer (`TrendLeakAnalyzer` emitting exact 4 verdicts) wired into SQLite `incidents` persistence
 
 ## Queued Phases (Do Not Start Without Phase Gate Completion)
-- [ ] Phase 6: Investigation engine & memory leak trend analyzer
 - [ ] Phase 7: Explainable recommendation builder (9 mandatory questions)
 - [ ] Phase 8: Approval gateway (PID reuse + stale TTL checks) & append-only audit log
 - [ ] Phase 9: Local authenticated API, dashboard & notification sinks
