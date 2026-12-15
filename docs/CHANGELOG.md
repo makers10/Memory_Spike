@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.8.0-phase7] - 2026-12-15
+### Added
+- Implemented `recommendation.Builder` (`internal/recommendation/builder.go`) generating validated recommendations answering all 9 mandatory explainability questions, separating `[Fact/...]` from `[Hypothesis ...]`, prioritizing read-only safe guidance, and requiring explicit approval on any impactful advisory action.
+- Implemented `alerting.LifecycleManager` (`internal/alerting/manager.go`) with PID-identity-keyed deduplication, cooldown enforcement, escalation bypass, recovery transitions, notifier dispatch, and user dismissal hooked into `store.MarkDismissed`.
+- Wired recommendation building, SQLite `recommendations` persistence, and alerting lifecycle into `internal/app/runner.go`.
+- Added unit tests in `internal/recommendation/builder_test.go` and `internal/alerting/manager_test.go`; updated `TASKS.md` and `docs/CHANGELOG.md`.
+
 ## [0.7.0-phase6] - 2026-12-15
 ### Added
 - Implemented `investigation.EvidenceInvestigator` (`internal/investigation/investigator.go`) gathering verifiable OS/process/baseline/lineage/swap/pressure facts and bounded, uncertainty-aware hypotheses without inventing root causes.

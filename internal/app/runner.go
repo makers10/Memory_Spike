@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/memory-spike/memguard/internal/alerting"
 	"github.com/memory-spike/memguard/internal/analyzer"
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/collector"
@@ -19,6 +20,7 @@ import (
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/process"
+	"github.com/memory-spike/memguard/internal/recommendation"
 	"github.com/memory-spike/memguard/internal/scheduler"
 	"github.com/memory-spike/memguard/internal/storage"
 )
@@ -96,6 +98,12 @@ func Run(
 		HighPressure:  cfg.Detection.SystemPressureThresholdPct,
 	})
 	leakAnalyzer := analyzer.NewTrendLeakAnalyzer(analyzer.DefaultConfig())
+	recommender := recommendation.NewBuilder(cfg.Approval.Mode, cfg.Detection.SystemPressureThresholdPct)
+	alertMgr := alerting.NewLifecycleManager(alerting.ManagerOptions{
+		Cooldown:  cfg.Detection.AlertCooldown,
+		OnDismiss: store.MarkDismissed,
+		Logger:    logger,
+	})
 
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)
@@ -115,7 +123,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateAndPersist(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, recommender, alertMgr)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -200,7 +208,7 @@ func Run(
 	return nil
 }
 
-func investigateAndPersist(
+func investigateRecommendAndAlert(
 	ctx context.Context,
 	logger *slog.Logger,
 	serviceName string,
@@ -209,9 +217,19 @@ func investigateAndPersist(
 	store *storage.SQLiteStore,
 	inv investigation.Investigator,
 	la analyzer.LeakAnalyzer,
+	recBuilder recommendation.Recommender,
+	alertMgr alerting.Manager,
 ) {
 	for _, sig := range sigs {
 		if sig.Recovered {
+			if al, notify, err := alertMgr.Process(ctx, sig, recommendation.Recommendation{}); err == nil && notify {
+				logger.Info("alert recovered",
+					"service", serviceName,
+					"alert_id", al.ID,
+					"pid", sig.Process.PID,
+					"app_key", sig.Process.AppKey,
+				)
+			}
 			continue
 		}
 		rep, err := inv.Investigate(ctx, sig, snap)
@@ -227,16 +245,29 @@ func investigateAndPersist(
 		if saveErr := store.SaveInvestigation(ctx, rep); saveErr != nil {
 			logger.Warn("save investigation warning", "incident_id", rep.IncidentID, "error", saveErr)
 		}
-		logger.Info("investigation completed",
+		rec, recErr := recBuilder.Build(ctx, rep, assess, nil)
+		if recErr != nil {
+			logger.Warn("recommendation build warning", "incident_id", rep.IncidentID, "error", recErr)
+			continue
+		}
+		if saveRecErr := store.SaveRecommendation(ctx, rec); saveRecErr != nil {
+			logger.Warn("save recommendation warning", "recommendation_id", rec.ID, "error", saveRecErr)
+		}
+		al, notify, alertErr := alertMgr.Process(ctx, sig, rec)
+		if alertErr != nil {
+			logger.Warn("alert manager warning", "incident_id", rep.IncidentID, "error", alertErr)
+		}
+		logger.Info("investigation and recommendation completed",
 			"service", serviceName,
 			"incident_id", rep.IncidentID,
+			"recommendation_id", rec.ID,
+			"alert_id", al.ID,
+			"alert_notified", notify,
 			"pid", sig.Process.PID,
 			"app_key", sig.Process.AppKey,
-			"facts", len(rep.Facts),
-			"hypotheses", len(rep.Hypotheses),
-			"insufficient_data", rep.InsufficientData,
 			"leak_verdict", assess.Verdict,
-			"leak_confidence", assess.Confidence,
+			"what_happened", rec.WhatHappened,
+			"suggested_actions", len(rec.SuggestedActions),
 		)
 	}
 }
