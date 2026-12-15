@@ -1,6 +1,6 @@
 # TASKS.md — Memory_Spike Development Tracker
 
-## Current Phase: Phase 8 — Approval Gateway & Append-Only Audit Log (Completed)
+## Current Phase: Phase 9 — Local Authenticated API, Dashboard & Notification Sinks (Completed)
 - [x] Analyze requirements and safety invariants
 - [x] Create modular Go repository structure (`cmd/`, `internal/`, `platform/`, `configs/`, `docs/`, `tests/`, `migrations/`, `web/`, `scripts/`)
 - [x] Define canonical metric data models (`internal/metrics`) with distinct RSS/VMS/WorkingSet/PrivateBytes and PID-reuse identity
@@ -17,7 +17,7 @@
 - [x] Phase 6: Investigation engine (`EvidenceInvestigator`) and conservative memory leak trend analyzer (`TrendLeakAnalyzer` emitting exact 4 verdicts) wired into SQLite `incidents` persistence
 - [x] Phase 7: Explainable recommendation builder (`recommendation.Builder` answering all 9 mandatory questions with Fact/Hypothesis separation & read-only defaults) and alert lifecycle manager (`alerting.LifecycleManager` with deduplication, cooldown, recovery, and user dismissal)
 - [x] Phase 8: Human-in-the-loop approval gateway (`approval.SafeGateway` with read-only defaults, stale-TTL rejection, live PID+StartTime revalidation, no auto-termination) and tamper-evident append-only audit log (`audit.FileLogger`)
+- [x] Phase 9: Local authenticated loopback API (`api.LocalServer` with constant-time bearer auth, strict JSON input validation, read-only posture), embedded zero-CDN HTML dashboard (`web/dashboard`), and notification sinks (`LogNotifier`, `RingNotifier`)
 
 ## Queued Phases (Do Not Start Without Phase Gate Completion)
-- [ ] Phase 9: Local authenticated API, dashboard & notification sinks
 - [ ] Phase 10: Prediction engine, privacy hardening & cross-platform Windows/Linux validation

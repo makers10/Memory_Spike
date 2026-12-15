@@ -24,6 +24,7 @@ func writeTempConfig(t *testing.T) (string, string) {
 	cfg := config.DefaultConfig()
 	cfg.Storage.DatabasePath = dbPath
 	cfg.Approval.AuditLogPath = filepath.Join(dir, "audit.jsonl")
+	cfg.API.ListenAddress = "127.0.0.1:0"
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal temp config: %v", err)

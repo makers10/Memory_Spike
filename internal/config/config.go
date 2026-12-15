@@ -106,6 +106,7 @@ type APIConfig struct {
 	ListenAddress    string `json:"listen_address"`
 	RequireAuthToken bool   `json:"require_auth_token"`
 	ReadOnly         bool   `json:"read_only"`
+	AuthToken        string `json:"auth_token,omitempty"`
 }
 
 // LoggingConfig governs structured logging.

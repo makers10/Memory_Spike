@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/memory-spike/memguard/internal/alerting"
 	"github.com/memory-spike/memguard/internal/analyzer"
+	"github.com/memory-spike/memguard/internal/api"
 	"github.com/memory-spike/memguard/internal/approval"
 	"github.com/memory-spike/memguard/internal/audit"
 	"github.com/memory-spike/memguard/internal/baseline"
@@ -107,8 +109,10 @@ func Run(
 	}
 	idValidator := process.NewLiveIdentityValidator(plat)
 	gateway := approval.NewSafeGateway(cfg.Approval, idValidator, auditLog, approval.DefaultReadOnlyExecutors(plat), nil)
+	logNotifier := alerting.NewLogNotifier(logger)
 	alertMgr := alerting.NewLifecycleManager(alerting.ManagerOptions{
-		Cooldown: cfg.Detection.AlertCooldown,
+		Cooldown:  cfg.Detection.AlertCooldown,
+		Notifiers: []alerting.Notifier{logNotifier},
 		OnDismiss: func(dCtx context.Context, incidentID, reason string, at time.Time) error {
 			if err := store.MarkDismissed(dCtx, incidentID, reason, at); err != nil {
 				return err
@@ -124,11 +128,19 @@ func Run(
 		Logger: logger,
 	})
 
+	var snapMu sync.RWMutex
+	var latestSnap metrics.MetricSnapshot
+	var hasSnap bool
+
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)
 		if err != nil {
 			return err
 		}
+		snapMu.Lock()
+		latestSnap = snap
+		hasSnap = true
+		snapMu.Unlock()
 		for _, p := range snap.Processes {
 			if obsErr := learner.Observe(runCtx, p); obsErr != nil && runCtx.Err() == nil {
 				logger.Warn("baseline observe warning", "error", obsErr)
@@ -199,6 +211,44 @@ func Run(
 		}
 	}
 
+	var apiServer *api.LocalServer
+	var apiWG sync.WaitGroup
+	if cfg.API.Enabled {
+		var err error
+		apiServer, err = api.NewLocalServer(api.Dependencies{
+			Config: cfg,
+			SnapshotProvider: func() (metrics.MetricSnapshot, bool) {
+				snapMu.RLock()
+				defer snapMu.RUnlock()
+				return latestSnap, hasSnap
+			},
+			HealthProvider: func() (collector.HealthStatus, metrics.SelfMetrics) {
+				sm, _ := selfCol.CollectSelf(context.Background())
+				return snapCol.Health(), sm
+			},
+			SuppressionProvider: detector.Stats,
+			AlertManager:        alertMgr,
+			IncidentStore:       store,
+			Retention:           store,
+			Gateway:             gateway,
+			AuditLogger:         auditLog,
+			Logger:              logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init local api server: %w", err)
+		}
+		if cfg.API.RequireAuthToken && cfg.API.AuthToken == "" {
+			fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token generated)\n", cfg.API.ListenAddress)
+		}
+		apiWG.Add(1)
+		go func() {
+			defer apiWG.Done()
+			if err := apiServer.Start(ctx); err != nil {
+				logger.Warn("local api server stopped with error", "error", err)
+			}
+		}()
+	}
+
 	logger.Info("starting monitoring loop",
 		"service", serviceName,
 		"platform", plat.Platform(),
@@ -214,6 +264,12 @@ func Run(
 	<-ctx.Done()
 	stopCtx, cancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
 	defer cancel()
+	if apiServer != nil {
+		if err := apiServer.Shutdown(stopCtx); err != nil {
+			logger.Warn("local api shutdown warning", "error", err)
+		}
+		apiWG.Wait()
+	}
 	if err := sched.Stop(stopCtx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}

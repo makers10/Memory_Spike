@@ -1,5 +1,13 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.10.0-phase9] - 2026-12-15
+### Added
+- Implemented `api.LocalServer` (`internal/api/server.go`) with constant-time bearer-token authentication, security headers, strict JSON input validation (`MaxBytesReader`, `DisallowUnknownFields`), `api.read_only` enforcement, health/snapshot/alerts/incidents/approvals/audit endpoints, and user history deletion.
+- Implemented self-contained embedded dashboard UI (`web/dashboard/index.html`, `web/dashboard/embed.go`) with XSS output escaping and zero external network assets.
+- Implemented `alerting.LogNotifier` and bounded `alerting.RingNotifier` (`internal/alerting/notifiers.go`).
+- Wired `LocalServer` and `LogNotifier` into `internal/app/runner.go` with graceful shutdown.
+- Added API security/validation tests (`internal/api/server_test.go`) and updated `TASKS.md` and `docs/CHANGELOG.md`.
+
 ## [0.9.0-phase8] - 2026-12-15
 ### Added
 - Implemented `audit.FileLogger` (`internal/audit/file_logger.go`) writing append-only `0600` JSONL records with SHA-256 hash chaining (`VerifyIntegrity`) and time-filtered queries.

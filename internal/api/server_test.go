@@ -1,0 +1,186 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/memory-spike/memguard/internal/alerting"
+	"github.com/memory-spike/memguard/internal/api"
+	"github.com/memory-spike/memguard/internal/approval"
+	"github.com/memory-spike/memguard/internal/audit"
+	"github.com/memory-spike/memguard/internal/collector"
+	"github.com/memory-spike/memguard/internal/config"
+	"github.com/memory-spike/memguard/internal/detection"
+	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/process"
+	"github.com/memory-spike/memguard/internal/recommendation"
+	"github.com/memory-spike/memguard/internal/storage"
+	"github.com/memory-spike/memguard/tests/mocks"
+)
+
+func setupTestAPI(t *testing.T, readOnly bool) (*api.LocalServer, *alerting.LifecycleManager, *approval.SafeGateway, *audit.FileLogger) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Storage.DatabasePath = filepath.Join(dir, "test.db")
+	cfg.Approval.AuditLogPath = filepath.Join(dir, "audit.jsonl")
+	cfg.API.ReadOnly = readOnly
+	cfg.API.ListenAddress = "127.0.0.1:0"
+
+	store, err := storage.NewSQLiteStore(cfg.Storage)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	auditLog, err := audit.NewFileLogger(cfg.Approval.AuditLogPath)
+	if err != nil {
+		t.Fatalf("NewFileLogger: %v", err)
+	}
+
+	now := time.Now().UTC()
+	target := metrics.ProcessIdentity{PID: 515, PPID: 1, Name: "worker", StartTime: now.Add(-time.Hour), AppKey: "worker"}
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		{
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity: target,
+					Memory:   metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(120 * 1024 * 1024), PrimaryKind: metrics.MetricRSS},
+				},
+			},
+		},
+	})
+
+	gw := approval.NewSafeGateway(cfg.Approval, process.NewLiveIdentityValidator(mc), auditLog, approval.DefaultReadOnlyExecutors(mc), nil)
+	alertMgr := alerting.NewLifecycleManager(alerting.ManagerOptions{Cooldown: time.Minute})
+	_, _, _ = alertMgr.Process(context.Background(), detection.Signal{
+		Process:        target,
+		Classification: detection.ClassTemporarySpike,
+		DetectedAt:     now,
+	}, recommendation.Recommendation{ID: "rec-1", IncidentID: "inc-1", WhatHappened: "spike"})
+
+	_ = gw.Propose(context.Background(), approval.ActionProposal{
+		ProposalID:     "prop-1",
+		IncidentID:     "inc-1",
+		ActionKind:     "inspect_diagnostics",
+		TargetProcess:  target,
+		Summary:        "Inspect worker",
+		ExpectedImpact: "None",
+		PossibleRisks:  "None",
+		ReadOnly:       true,
+	})
+
+	srv, err := api.NewLocalServer(api.Dependencies{
+		Config: cfg,
+		SnapshotProvider: func() (metrics.MetricSnapshot, bool) {
+			return metrics.MetricSnapshot{CollectedAt: now}, true
+		},
+		HealthProvider: func() (collector.HealthStatus, metrics.SelfMetrics) {
+			return collector.HealthStatus{Healthy: true, Platform: metrics.PlatformLinux}, metrics.SelfMetrics{Goroutines: 4}
+		},
+		AlertManager:  alertMgr,
+		IncidentStore: store,
+		Retention:     store,
+		Gateway:       gw,
+		AuditLogger:   auditLog,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalServer: %v", err)
+	}
+	return srv, alertMgr, gw, auditLog
+}
+
+func TestLocalServerAuthReadOnlyAndInputValidation(t *testing.T) {
+	srv, _, _, _ := setupTestAPI(t, true)
+	h := srv.Handler()
+
+	// Dashboard HTML renders without external assets.
+	dashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK || !strings.Contains(dashRec.Body.String(), "MemGuard") {
+		t.Fatalf("expected dashboard 200, got %d", dashRec.Code)
+	}
+	if dashRec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options DENY")
+	}
+
+	// Unauthenticated API call MUST be rejected (401).
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauthRec.Code)
+	}
+
+	// Authenticated GET /api/v1/health succeeds.
+	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	authReq.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+	authRec := httptest.NewRecorder()
+	h.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid bearer token, got %d", authRec.Code)
+	}
+
+	// Mutating endpoint MUST return 403 when api.read_only=true.
+	mutReq := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/prop-1/decide", bytes.NewBufferString(`{"status":"approved","approved_by":"op"}`))
+	mutReq.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+	mutRec := httptest.NewRecorder()
+	h.ServeHTTP(mutRec, mutReq)
+	if mutRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 in api.read_only=true mode, got %d", mutRec.Code)
+	}
+}
+
+func TestLocalServerAuthenticatedApprovalAndDismissalFlow(t *testing.T) {
+	srv, alertMgr, _, auditLog := setupTestAPI(t, false)
+	h := srv.Handler()
+
+	doPost := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unknown JSON field must fail input validation (400).
+	badRec := doPost("/api/v1/approvals/prop-1/decide", `{"status":"approved","approved_by":"op","evil":true}`)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown JSON field, got %d", badRec.Code)
+	}
+
+	// Valid approval -> execute -> audit recorded.
+	if rec := doPost("/api/v1/approvals/prop-1/decide", `{"status":"approved","approved_by":"op","reason":"ok"}`); rec.Code != http.StatusOK {
+		t.Fatalf("decide failed: %d %s", rec.Code, rec.Body.String())
+	}
+	execRec := doPost("/api/v1/approvals/prop-1/execute", `{}`)
+	if execRec.Code != http.StatusOK {
+		t.Fatalf("execute failed: %d %s", execRec.Code, execRec.Body.String())
+	}
+	var execPayload approval.ExecutionResult
+	if err := json.Unmarshal(execRec.Body.Bytes(), &execPayload); err != nil || execPayload.Status != approval.StatusExecuted {
+		t.Fatalf("unexpected execute payload: %s err=%v", execRec.Body.String(), err)
+	}
+
+	// Dismiss active alert via API.
+	active, _ := alertMgr.ListActive(context.Background())
+	if len(active) != 1 {
+		t.Fatalf("expected 1 active alert, got %d", len(active))
+	}
+	if rec := doPost("/api/v1/alerts/"+active[0].ID+"/dismiss", `{"reason":"known batch"}`); rec.Code != http.StatusOK {
+		t.Fatalf("dismiss failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Confirm audit trail integrity holds.
+	if err := auditLog.VerifyIntegrity(context.Background()); err != nil {
+		t.Fatalf("audit integrity failed: %v", err)
+	}
+}
