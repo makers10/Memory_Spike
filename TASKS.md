@@ -1,6 +1,6 @@
 # TASKS.md — Memory_Spike Development Tracker
 
-## Current Phase: Phase 7 — Explainable Recommendation Builder & Alert Lifecycle (Completed)
+## Current Phase: Phase 8 — Approval Gateway & Append-Only Audit Log (Completed)
 - [x] Analyze requirements and safety invariants
 - [x] Create modular Go repository structure (`cmd/`, `internal/`, `platform/`, `configs/`, `docs/`, `tests/`, `migrations/`, `web/`, `scripts/`)
 - [x] Define canonical metric data models (`internal/metrics`) with distinct RSS/VMS/WorkingSet/PrivateBytes and PID-reuse identity
@@ -16,8 +16,8 @@
 - [x] Phase 5: False-positive protection & noise filtering (`FalsePositiveGuard` with startup grace, critical-pressure override, baseline P99 tolerance, GC sawtooth damping, premature leak demotion, orphan-recovery suppression, and suppression stats)
 - [x] Phase 6: Investigation engine (`EvidenceInvestigator`) and conservative memory leak trend analyzer (`TrendLeakAnalyzer` emitting exact 4 verdicts) wired into SQLite `incidents` persistence
 - [x] Phase 7: Explainable recommendation builder (`recommendation.Builder` answering all 9 mandatory questions with Fact/Hypothesis separation & read-only defaults) and alert lifecycle manager (`alerting.LifecycleManager` with deduplication, cooldown, recovery, and user dismissal)
+- [x] Phase 8: Human-in-the-loop approval gateway (`approval.SafeGateway` with read-only defaults, stale-TTL rejection, live PID+StartTime revalidation, no auto-termination) and tamper-evident append-only audit log (`audit.FileLogger`)
 
 ## Queued Phases (Do Not Start Without Phase Gate Completion)
-- [ ] Phase 8: Approval gateway (PID reuse + stale TTL checks) & append-only audit log
 - [ ] Phase 9: Local authenticated API, dashboard & notification sinks
 - [ ] Phase 10: Prediction engine, privacy hardening & cross-platform Windows/Linux validation

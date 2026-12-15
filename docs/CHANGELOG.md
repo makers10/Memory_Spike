@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [0.9.0-phase8] - 2026-12-15
+### Added
+- Implemented `audit.FileLogger` (`internal/audit/file_logger.go`) writing append-only `0600` JSONL records with SHA-256 hash chaining (`VerifyIntegrity`) and time-filtered queries.
+- Implemented `approval.SafeGateway` (`internal/approval/gateway.go`) and `DefaultReadOnlyExecutors` (`internal/approval/executors.go`) enforcing explicit human approval, TTL expiration checks (`ErrApprovalStale`), `read_only` mode gating, disabled process termination, live `PID + Name + StartTime` revalidation (`ErrPIDIdentityMismatch`), replay prevention, and audit logging.
+- Wired `FileLogger` and `SafeGateway` into `internal/app/runner.go` and alert dismissal hooks.
+- Added unit tests in `internal/audit/file_logger_test.go` and `internal/approval/gateway_test.go`; updated `TASKS.md` and `docs/CHANGELOG.md`.
+
 ## [0.8.0-phase7] - 2026-12-15
 ### Added
 - Implemented `recommendation.Builder` (`internal/recommendation/builder.go`) generating validated recommendations answering all 9 mandatory explainability questions, separating `[Fact/...]` from `[Hypothesis ...]`, prioritizing read-only safe guidance, and requiring explicit approval on any impactful advisory action.

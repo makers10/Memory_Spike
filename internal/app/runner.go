@@ -12,6 +12,8 @@ import (
 
 	"github.com/memory-spike/memguard/internal/alerting"
 	"github.com/memory-spike/memguard/internal/analyzer"
+	"github.com/memory-spike/memguard/internal/approval"
+	"github.com/memory-spike/memguard/internal/audit"
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
@@ -99,10 +101,27 @@ func Run(
 	})
 	leakAnalyzer := analyzer.NewTrendLeakAnalyzer(analyzer.DefaultConfig())
 	recommender := recommendation.NewBuilder(cfg.Approval.Mode, cfg.Detection.SystemPressureThresholdPct)
+	auditLog, err := audit.NewFileLogger(cfg.Approval.AuditLogPath)
+	if err != nil {
+		return fmt.Errorf("init append-only audit log: %w", err)
+	}
+	idValidator := process.NewLiveIdentityValidator(plat)
+	gateway := approval.NewSafeGateway(cfg.Approval, idValidator, auditLog, approval.DefaultReadOnlyExecutors(plat), nil)
 	alertMgr := alerting.NewLifecycleManager(alerting.ManagerOptions{
-		Cooldown:  cfg.Detection.AlertCooldown,
-		OnDismiss: store.MarkDismissed,
-		Logger:    logger,
+		Cooldown: cfg.Detection.AlertCooldown,
+		OnDismiss: func(dCtx context.Context, incidentID, reason string, at time.Time) error {
+			if err := store.MarkDismissed(dCtx, incidentID, reason, at); err != nil {
+				return err
+			}
+			return auditLog.Record(dCtx, audit.Record{
+				Timestamp:  at,
+				Type:       audit.EventIncidentDismissed,
+				Actor:      "user",
+				IncidentID: incidentID,
+				Summary:    fmt.Sprintf("Incident dismissed by user: %s", reason),
+			})
+		},
+		Logger: logger,
 	})
 
 	processSnapshot := func(runCtx context.Context) error {
@@ -123,7 +142,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, recommender, alertMgr)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -219,6 +238,8 @@ func investigateRecommendAndAlert(
 	la analyzer.LeakAnalyzer,
 	recBuilder recommendation.Recommender,
 	alertMgr alerting.Manager,
+	gateway approval.Gateway,
+	approvalTTL time.Duration,
 ) {
 	for _, sig := range sigs {
 		if sig.Recovered {
@@ -256,6 +277,28 @@ func investigateRecommendAndAlert(
 		al, notify, alertErr := alertMgr.Process(ctx, sig, rec)
 		if alertErr != nil {
 			logger.Warn("alert manager warning", "incident_id", rep.IncidentID, "error", alertErr)
+		}
+		if notify && gateway != nil {
+			for _, act := range rec.SuggestedActions {
+				if act.Kind == "inspect_diagnostics" {
+					prop := approval.ActionProposal{
+						ProposalID:     fmt.Sprintf("prop-%s-%s", rep.IncidentID, act.ActionID),
+						IncidentID:     rep.IncidentID,
+						ActionKind:     act.Kind,
+						TargetProcess:  sig.Process,
+						Summary:        act.Title,
+						ExpectedImpact: act.ExpectedImpact,
+						PossibleRisks:  act.Risks,
+						ReadOnly:       act.ReadOnlySafe,
+						CreatedAt:      rep.CreatedAt,
+						ExpiresAt:      rep.CreatedAt.Add(approvalTTL),
+					}
+					if propErr := gateway.Propose(ctx, prop); propErr != nil {
+						logger.Warn("approval proposal warning", "incident_id", rep.IncidentID, "error", propErr)
+					}
+					break
+				}
+			}
 		}
 		logger.Info("investigation and recommendation completed",
 			"service", serviceName,
