@@ -54,6 +54,12 @@ type procSeries struct {
 	points   []procPoint
 }
 
+type pendingForecast struct {
+	identity metrics.ProcessIdentity
+	pred     MemoryPrediction
+	dueAt    time.Time
+}
+
 // ErrorStats summarizes realized forecast accuracy over evaluated predictions.
 type ErrorStats struct {
 	EvaluatedCount    int     `json:"evaluated_count"`
@@ -69,6 +75,7 @@ type TrendPredictor struct {
 	mu         sync.Mutex
 	procs      map[int32]*procSeries
 	sysHistory []sysPoint
+	pending    []pendingForecast
 	errors     []ErrorRecord
 }
 
@@ -207,6 +214,10 @@ func (p *TrendPredictor) PredictProcess(
 		}, nil
 	}
 
+	if !pts[len(pts)-1].at.IsZero() {
+		now = pts[len(pts)-1].at
+	}
+
 	xs := make([]float64, len(pts))
 	ys := make([]float64, len(pts))
 	t0 := pts[0].at
@@ -238,7 +249,7 @@ func (p *TrendPredictor) PredictProcess(
 	conf := computeForecastConfidence(len(pts), p.cfg.MinSamples, r2, horizonRatio, meanRelErr)
 	risk := classifyProcessRisk(projected, totalRAM, conf, p.cfg)
 
-	return MemoryPrediction{
+	pred := MemoryPrediction{
 		TargetAppKey:        identity.AppKey,
 		MetricKind:          kind,
 		Horizon:             horizon,
@@ -249,7 +260,13 @@ func (p *TrendPredictor) PredictProcess(
 		PressureRisk:        risk,
 		InsufficientHistory: false,
 		GeneratedAt:         now,
-	}, nil
+	}
+
+	p.mu.Lock()
+	p.enqueuePendingLocked(identity, pred, now.Add(horizon))
+	p.mu.Unlock()
+
+	return pred, nil
 }
 
 // PredictSystemPressure forecasts near-term host RAM pressure risk.
@@ -314,6 +331,99 @@ func (p *TrendPredictor) RecordOutcome(ctx context.Context, pred MemoryPredictio
 		return ErrorRecord{}, errors.New("prediction target_app_key must be non-empty")
 	}
 
+	rec := buildErrorRecord(pred, actualBytes, time.Now().UTC())
+	p.mu.Lock()
+	p.appendErrorLocked(rec)
+	p.mu.Unlock()
+	return rec, nil
+}
+
+// EvaluatePending checks previously issued forecasts whose horizon has elapsed
+// against snap.Processes and records realized errors automatically.
+func (p *TrendPredictor) EvaluatePending(ctx context.Context, snap metrics.MetricSnapshot) ([]ErrorRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := snap.CollectedAt
+	if now.IsZero() {
+		now = snap.System.Timestamp
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	byPID := make(map[int32]metrics.ProcessMetrics, len(snap.Processes))
+	for _, proc := range snap.Processes {
+		if !proc.IsSelf {
+			byPID[proc.Identity.PID] = proc
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.pending) == 0 {
+		return nil, nil
+	}
+
+	var evaluated []ErrorRecord
+	remaining := p.pending[:0]
+
+	for _, pf := range p.pending {
+		if now.Before(pf.dueAt) {
+			remaining = append(remaining, pf)
+			continue
+		}
+		proc, ok := byPID[pf.identity.PID]
+		if !ok {
+			// Wait briefly for transient missing-process-info before dropping exited processes.
+			if now.Sub(pf.dueAt) <= 2*time.Minute {
+				remaining = append(remaining, pf)
+			}
+			continue
+		}
+		if !proc.Identity.Matches(pf.identity) || proc.Memory.PrimaryKind != pf.pred.MetricKind {
+			// PID was reused by another process: drop without polluting error metrics.
+			continue
+		}
+		actual, hasVal := proc.Memory.PrimaryValue()
+		if !hasVal {
+			continue
+		}
+		rec := buildErrorRecord(pf.pred, actual, now)
+		p.appendErrorLocked(rec)
+		evaluated = append(evaluated, rec)
+	}
+
+	p.pending = remaining
+	return evaluated, nil
+}
+
+func (p *TrendPredictor) enqueuePendingLocked(id metrics.ProcessIdentity, pred MemoryPrediction, dueAt time.Time) {
+	const maxPending = 100
+	for _, existing := range p.pending {
+		if existing.identity.Matches(id) && existing.pred.Horizon == pred.Horizon && dueAt.Sub(existing.dueAt) < pred.Horizon/2 {
+			return
+		}
+	}
+	p.pending = append(p.pending, pendingForecast{
+		identity: id,
+		pred:     pred,
+		dueAt:    dueAt,
+	})
+	if len(p.pending) > maxPending {
+		p.pending = p.pending[len(p.pending)-maxPending:]
+	}
+}
+
+func (p *TrendPredictor) appendErrorLocked(rec ErrorRecord) {
+	p.errors = append(p.errors, rec)
+	if len(p.errors) > 200 {
+		p.errors = p.errors[len(p.errors)-200:]
+	}
+}
+
+func buildErrorRecord(pred MemoryPrediction, actualBytes uint64, at time.Time) ErrorRecord {
 	var absErr uint64
 	if actualBytes >= pred.PredictedBytes {
 		absErr = actualBytes - pred.PredictedBytes
@@ -324,24 +434,14 @@ func (p *TrendPredictor) RecordOutcome(ctx context.Context, pred MemoryPredictio
 	if denom < 1 {
 		denom = 1
 	}
-	relErr := float64(absErr) / denom
-
-	rec := ErrorRecord{
+	return ErrorRecord{
 		PredictionID:   fmt.Sprintf("pred-%s-%d", pred.TargetAppKey, pred.GeneratedAt.UTC().UnixNano()),
 		PredictedBytes: pred.PredictedBytes,
 		ActualBytes:    actualBytes,
 		AbsErrorBytes:  absErr,
-		RelativeError:  relErr,
-		EvaluatedAt:    time.Now().UTC(),
+		RelativeError:  float64(absErr) / denom,
+		EvaluatedAt:    at.UTC(),
 	}
-
-	p.mu.Lock()
-	p.errors = append(p.errors, rec)
-	if len(p.errors) > 200 {
-		p.errors = p.errors[len(p.errors)-200:]
-	}
-	p.mu.Unlock()
-	return rec, nil
 }
 
 // Stats returns aggregated accuracy metrics across recorded prediction outcomes.

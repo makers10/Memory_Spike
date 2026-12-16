@@ -19,6 +19,7 @@ import (
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
 	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/prediction"
 	"github.com/memory-spike/memguard/internal/process"
 	"github.com/memory-spike/memguard/internal/recommendation"
 	"github.com/memory-spike/memguard/internal/storage"
@@ -85,6 +86,9 @@ func setupTestAPI(t *testing.T, readOnly bool) (*api.LocalServer, *alerting.Life
 		HealthProvider: func() (collector.HealthStatus, metrics.SelfMetrics) {
 			return collector.HealthStatus{Healthy: true, Platform: metrics.PlatformLinux}, metrics.SelfMetrics{Goroutines: 4}
 		},
+		PredictionStatsProvider: func() prediction.ErrorStats {
+			return prediction.ErrorStats{EvaluatedCount: 3, MeanAbsErrorBytes: 1024}
+		},
 		AlertManager:  alertMgr,
 		IncidentStore: store,
 		Retention:     store,
@@ -120,13 +124,13 @@ func TestLocalServerAuthReadOnlyAndInputValidation(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", unauthRec.Code)
 	}
 
-	// Authenticated GET /api/v1/health succeeds.
+	// Authenticated GET /api/v1/health succeeds and exposes prediction_error_stats.
 	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
 	authReq.Header.Set("Authorization", "Bearer "+srv.AuthToken())
 	authRec := httptest.NewRecorder()
 	h.ServeHTTP(authRec, authReq)
-	if authRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid bearer token, got %d", authRec.Code)
+	if authRec.Code != http.StatusOK || !strings.Contains(authRec.Body.String(), `"prediction_error_stats"`) {
+		t.Fatalf("expected 200 with prediction_error_stats, got %d body=%s", authRec.Code, authRec.Body.String())
 	}
 
 	// Mutating endpoint MUST return 403 when api.read_only=true.

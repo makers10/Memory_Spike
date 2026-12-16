@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,5 +106,77 @@ func TestRunGracefulCancel(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "monitoring stopped cleanly") {
 		t.Fatalf("expected clean shutdown log, got %q", out.String())
+	}
+}
+
+func TestRunLiveLoopbackAPIAndPredictionOutcomeHealth(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Agent.SamplingInterval = time.Second
+	cfg.Storage.DatabasePath = filepath.Join(dir, "live.db")
+	cfg.Approval.AuditLogPath = filepath.Join(dir, "live-audit.jsonl")
+	cfg.API.ListenAddress = addr
+	cfg.API.AuthToken = "test-live-bearer-token"
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal cfg: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "cfg.json")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+
+	mc := mocks.NewMockCollector(metrics.PlatformWindows, []mocks.Step{
+		{
+			System: metrics.SystemResourceMetrics{
+				Platform:        metrics.PlatformWindows,
+				CPUUsagePercent: 10.0,
+				Memory:          metrics.SystemMemoryMetrics{TotalRAMBytes: 8 * 1024 * 1024 * 1024, UsedRAMBytes: 3 * 1024 * 1024 * 1024},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out, errBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Run(ctx, []string{"-config", cfgPath}, mc, nil, &out, &errBuf, "memguard")
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	var healthyBody string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/health", nil)
+		req.Header.Set("Authorization", "Bearer test-live-bearer-token")
+		resp, reqErr := client.Do(req)
+		if reqErr == nil {
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				healthyBody = buf.String()
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	cancel()
+	if runErr := <-done; runErr != nil {
+		t.Fatalf("app.Run exited with error: %v", runErr)
+	}
+	if !strings.Contains(healthyBody, `"prediction_error_stats"`) {
+		t.Fatalf("expected live /api/v1/health with prediction_error_stats, got %q", healthyBody)
 	}
 }

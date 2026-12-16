@@ -156,6 +156,19 @@ func Run(
 		}
 		if predObsErr := predictor.ObserveSnapshot(runCtx, snap); predObsErr != nil && runCtx.Err() == nil {
 			logger.Warn("prediction observe warning", "error", predObsErr)
+		} else if evalRecs, evalErr := predictor.EvaluatePending(runCtx, snap); evalErr != nil && runCtx.Err() == nil {
+			logger.Warn("prediction evaluation warning", "error", evalErr)
+		} else {
+			for _, er := range evalRecs {
+				logger.Info("prediction outcome evaluated",
+					"service", serviceName,
+					"prediction_id", er.PredictionID,
+					"predicted_bytes", er.PredictedBytes,
+					"actual_bytes", er.ActualBytes,
+					"abs_error_bytes", er.AbsErrorBytes,
+					"relative_error", er.RelativeError,
+				)
+			}
 		}
 		if eqErr := batcher.Enqueue(runCtx, snap); eqErr != nil {
 			logger.Warn("storage enqueue flush warning", "error", eqErr)
@@ -237,13 +250,14 @@ func Run(
 				sm, _ := selfCol.CollectSelf(context.Background())
 				return snapCol.Health(), sm
 			},
-			SuppressionProvider: detector.Stats,
-			AlertManager:        alertMgr,
-			IncidentStore:       store,
-			Retention:           store,
-			Gateway:             gateway,
-			AuditLogger:         auditLog,
-			Logger:              logger,
+			SuppressionProvider:     detector.Stats,
+			PredictionStatsProvider: predictor.Stats,
+			AlertManager:            alertMgr,
+			IncidentStore:           store,
+			Retention:               store,
+			Gateway:                 gateway,
+			AuditLogger:             auditLog,
+			Logger:                  logger,
 		})
 		if err != nil {
 			return fmt.Errorf("init local api server: %w", err)

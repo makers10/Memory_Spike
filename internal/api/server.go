@@ -24,6 +24,7 @@ import (
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
 	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/prediction"
 	"github.com/memory-spike/memguard/internal/storage"
 	"github.com/memory-spike/memguard/web/dashboard"
 )
@@ -32,16 +33,17 @@ const maxJSONBodyBytes = 64 * 1024
 
 // Dependencies supplies runtime services exposed via the local authenticated HTTP API.
 type Dependencies struct {
-	Config              config.Config
-	SnapshotProvider    func() (metrics.MetricSnapshot, bool)
-	HealthProvider      func() (collector.HealthStatus, metrics.SelfMetrics)
-	SuppressionProvider func() detection.SuppressionStats
-	AlertManager        alerting.Manager
-	IncidentStore       storage.IncidentStore
-	Retention           storage.RetentionManager
-	Gateway             approval.Gateway
-	AuditLogger         audit.Logger
-	Logger              *slog.Logger
+	Config                  config.Config
+	SnapshotProvider        func() (metrics.MetricSnapshot, bool)
+	HealthProvider          func() (collector.HealthStatus, metrics.SelfMetrics)
+	SuppressionProvider     func() detection.SuppressionStats
+	PredictionStatsProvider func() prediction.ErrorStats
+	AlertManager            alerting.Manager
+	IncidentStore           storage.IncidentStore
+	Retention               storage.RetentionManager
+	Gateway                 approval.Gateway
+	AuditLogger             audit.Logger
+	Logger                  *slog.Logger
 }
 
 // LocalServer implements Server with bearer-token auth, strict input validation,
@@ -235,14 +237,20 @@ func (s *LocalServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		st := s.deps.SuppressionProvider()
 		supStats = &st
 	}
+	var predStats *prediction.ErrorStats
+	if s.deps.PredictionStatsProvider != nil {
+		ps := s.deps.PredictionStatsProvider()
+		predStats = &ps
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "ok",
-		"approval_mode":     s.deps.Config.Approval.Mode,
-		"api_read_only":     s.deps.Config.API.ReadOnly,
-		"local_only":        s.deps.Config.Privacy.LocalOnly,
-		"collector_health":  colHealth,
-		"self_metrics":      selfMetrics,
-		"suppression_stats": supStats,
+		"status":                 "ok",
+		"approval_mode":          s.deps.Config.Approval.Mode,
+		"api_read_only":          s.deps.Config.API.ReadOnly,
+		"local_only":             s.deps.Config.Privacy.LocalOnly,
+		"collector_health":       colHealth,
+		"self_metrics":           selfMetrics,
+		"suppression_stats":      supStats,
+		"prediction_error_stats": predStats,
 	})
 }
 

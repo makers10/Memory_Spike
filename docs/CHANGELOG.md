@@ -1,5 +1,11 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.2] - 2026-12-16
+### Added
+- Implemented automatic expired-forecast outcome evaluation (`TrendPredictor.EvaluatePending`) with PID-reuse filtering in `internal/prediction/predictor.go`.
+- Wired `EvaluatePending` into `internal/app/runner.go` and exposed `prediction_error_stats` on `GET /api/v1/health` (`internal/api/server.go`).
+- Added unit, API, and live loopback daemon HTTP tests in `internal/prediction/predictor_test.go`, `internal/api/server_test.go`, and `internal/app/runner_test.go`.
+
 ## [1.0.1] - 2026-12-16
 ### Added
 - Added end-to-end deterministic pipeline integration test (`tests/integration/pipeline_test.go`) and OS-live integration suites for Linux (`tests/integration/linux_e2e_test.go`) and Windows (`tests/integration/windows_e2e_test.go`).
