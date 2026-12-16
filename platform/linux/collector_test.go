@@ -4,7 +4,9 @@ package linux_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +91,19 @@ func TestLinuxSystemCollectorIntegration(t *testing.T) {
 	if selfProc.Memory.PrimaryKind != metrics.MetricRSS {
 		t.Fatalf("expected PrimaryKind=%s, got %s", metrics.MetricRSS, selfProc.Memory.PrimaryKind)
 	}
+	if commRaw, commErr := os.ReadFile(fmt.Sprintf("/proc/%d/comm", selfPID)); commErr == nil {
+		expectedComm := strings.TrimSpace(string(commRaw))
+		if selfProc.Identity.Name != expectedComm {
+			t.Fatalf("expected /proc/%d/comm name %q, got %q", selfPID, expectedComm, selfProc.Identity.Name)
+		}
+	}
+
+	// Second sample exercises CPU delta tracking on Linux cleanly.
+	time.Sleep(15 * time.Millisecond)
+	if _, err := col.CollectProcessByPID(ctx, selfPID); err != nil {
+		t.Fatalf("second CollectProcessByPID(%d) failed: %v", selfPID, err)
+	}
+
 	if _, err := col.CollectProcessByPID(ctx, 9999999); err == nil {
 		t.Fatalf("expected error for non-existent PID")
 	}

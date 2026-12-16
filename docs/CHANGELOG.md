@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.1] - 2026-12-16
+### Added
+- Added end-to-end deterministic pipeline integration test (`tests/integration/pipeline_test.go`) and OS-live integration suites for Linux (`tests/integration/linux_e2e_test.go`) and Windows (`tests/integration/windows_e2e_test.go`).
+- Enhanced `platform/linux/collector_test.go` with `/proc/<pid>/comm` privacy verification and consecutive CPU delta checks.
+- Added GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `gofmt`, `go vet`, `-race` + live Linux tests on `ubuntu-latest`, and Windows tests on `windows-latest`.
+- Tidied `go.mod` and `go.sum` direct/indirect requirements.
+
 ## [1.0.0-phase10] - 2026-12-15
 ### Added
 - Implemented `prediction.TrendPredictor` (`internal/prediction/predictor.go`) providing short-term process and system-pressure trend forecasts with confidence intervals, insufficient-history uncertainty gating (`RiskUncertain`), and realized prediction error tracking (`RecordOutcome`, `ErrorStats`).
