@@ -59,6 +59,30 @@ func TestConfigValidationRejectsUnsafeStates(t *testing.T) {
 			name:   "non-loopback unauthenticated API",
 			mutate: func(c *Config) { c.API.ListenAddress = "0.0.0.0:8787"; c.API.RequireAuthToken = false },
 		},
+		{
+			name: "non-loopback plaintext HTTP cloud AI endpoint",
+			mutate: func(c *Config) {
+				c.Privacy.LocalOnly = false
+				c.Privacy.CloudAIEnabled = true
+				c.Privacy.CloudAIProvider = "openai"
+				c.Privacy.CloudAIEndpoint = "http://api.example.com/v1/chat/completions"
+			},
+		},
+		{
+			name: "invalid scheme cloud AI endpoint",
+			mutate: func(c *Config) {
+				c.Privacy.LocalOnly = false
+				c.Privacy.CloudAIEnabled = true
+				c.Privacy.CloudAIProvider = "openai"
+				c.Privacy.CloudAIEndpoint = "ftp://api.example.com/v1/chat/completions"
+			},
+		},
+		{
+			name: "excessive cloud AI timeout",
+			mutate: func(c *Config) {
+				c.Privacy.CloudAITimeout = 2 * time.Minute
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -80,5 +104,23 @@ func TestLoadFromFileRejectsUnknownFields(t *testing.T) {
 	}
 	if _, err := LoadFromFile(badPath); err == nil {
 		t.Fatalf("expected LoadFromFile to reject unknown fields")
+	}
+}
+
+func TestConfigValidateAllowsHTTPSAndLoopbackHTTPCloudAIEndpoint(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://api.openai.com/v1/chat/completions",
+		"http://127.0.0.1:11434/v1/chat/completions",
+		"http://localhost:8080/v1/chat/completions",
+	} {
+		cfg := DefaultConfig()
+		cfg.Privacy.LocalOnly = false
+		cfg.Privacy.CloudAIEnabled = true
+		cfg.Privacy.CloudAIProvider = "openai"
+		cfg.Privacy.CloudAIEndpoint = endpoint
+		cfg.Privacy.CloudAITimeout = 10 * time.Second
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected endpoint %q to validate, got %v", endpoint, err)
+		}
 	}
 }

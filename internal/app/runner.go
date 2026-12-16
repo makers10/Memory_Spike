@@ -139,6 +139,21 @@ func Run(
 	if !privacyPolicy.IsLocalOnly() {
 		logger.Warn("privacy local_only is disabled; external features remain advisory only")
 	}
+	var aiClient privacy.AIExplanationClient
+	if cfg.Privacy.CloudAIEnabled && cfg.Privacy.CloudAIEndpoint != "" {
+		httpClient, aiErr := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{
+			Endpoint:  cfg.Privacy.CloudAIEndpoint,
+			Model:     cfg.Privacy.CloudAIModel,
+			APIKeyEnv: cfg.Privacy.CloudAIAPIKeyEnv,
+			Timeout:   cfg.Privacy.CloudAITimeout,
+		})
+		if aiErr != nil {
+			logger.Warn("cloud AI explanation client disabled due to configuration error", "error", aiErr)
+		} else {
+			aiClient = privacy.NewGuardedAIClient(privacyPolicy, privacy.NewStrictRedactor(cfg.Privacy), httpClient)
+			logger.Info("cloud AI advisory client configured", "provider", cfg.Privacy.CloudAIProvider)
+		}
+	}
 
 	processSnapshot := func(runCtx context.Context) error {
 		snap, err := snapCol.CollectSnapshot(runCtx)
@@ -178,7 +193,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL, aiClient)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -322,6 +337,7 @@ func investigateRecommendAndAlert(
 	alertMgr alerting.Manager,
 	gateway approval.Gateway,
 	approvalTTL time.Duration,
+	aiClient privacy.AIExplanationClient,
 ) {
 	for _, sig := range sigs {
 		if sig.Recovered {
@@ -400,6 +416,19 @@ func investigateRecommendAndAlert(
 			"what_happened", rec.WhatHappened,
 			"suggested_actions", len(rec.SuggestedActions),
 		)
+		if notify && aiClient != nil {
+			advisory, aiErr := aiClient.Explain(ctx, rec)
+			if aiErr != nil {
+				logger.Warn("cloud AI advisory warning", "incident_id", rep.IncidentID, "error", aiErr)
+			} else {
+				logger.Info("ai_advisory_explanation",
+					"service", serviceName,
+					"incident_id", rep.IncidentID,
+					"recommendation_id", rec.ID,
+					"advisory", advisory,
+				)
+			}
+		}
 	}
 }
 

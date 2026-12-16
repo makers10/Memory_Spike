@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -82,13 +84,17 @@ type StorageConfig struct {
 
 // PrivacyConfig enforces local-first, no-telemetry, minimal-collection defaults.
 type PrivacyConfig struct {
-	LocalOnly              bool   `json:"local_only"`
-	TelemetryEnabled       bool   `json:"telemetry_enabled"`
-	CollectCommandLineArgs bool   `json:"collect_command_line_args"`
-	CollectSensitivePaths  bool   `json:"collect_sensitive_paths"`
-	RedactUsernames        bool   `json:"redact_usernames"`
-	CloudAIEnabled         bool   `json:"cloud_ai_enabled"`
-	CloudAIProvider        string `json:"cloud_ai_provider,omitempty"`
+	LocalOnly              bool          `json:"local_only"`
+	TelemetryEnabled       bool          `json:"telemetry_enabled"`
+	CollectCommandLineArgs bool          `json:"collect_command_line_args"`
+	CollectSensitivePaths  bool          `json:"collect_sensitive_paths"`
+	RedactUsernames        bool          `json:"redact_usernames"`
+	CloudAIEnabled         bool          `json:"cloud_ai_enabled"`
+	CloudAIProvider        string        `json:"cloud_ai_provider,omitempty"`
+	CloudAIEndpoint        string        `json:"cloud_ai_endpoint,omitempty"`
+	CloudAIModel           string        `json:"cloud_ai_model,omitempty"`
+	CloudAIAPIKeyEnv       string        `json:"cloud_ai_api_key_env,omitempty"`
+	CloudAITimeout         time.Duration `json:"cloud_ai_timeout,omitempty"`
 }
 
 // ApprovalConfig enforces explicit user approval and PID/stale-approval safeguards.
@@ -297,6 +303,25 @@ func (c Config) Validate() error {
 	}
 	if c.Privacy.CloudAIEnabled && c.Privacy.CloudAIProvider == "" {
 		return errors.New("privacy.cloud_ai_provider must be set when cloud_ai_enabled is true")
+	}
+	if c.Privacy.CloudAITimeout < 0 || c.Privacy.CloudAITimeout > 60*time.Second {
+		return errors.New("privacy.cloud_ai_timeout must be between 0s and 60s")
+	}
+	if c.Privacy.CloudAIEnabled && c.Privacy.CloudAIEndpoint != "" {
+		u, err := url.Parse(strings.TrimSpace(c.Privacy.CloudAIEndpoint))
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			return errors.New("privacy.cloud_ai_endpoint must be a valid URL")
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			// Allowed for remote and local encrypted endpoints.
+		case "http":
+			if !isLoopbackHost(u.Hostname()) {
+				return errors.New("privacy.cloud_ai_endpoint requires https for non-loopback hosts")
+			}
+		default:
+			return errors.New("privacy.cloud_ai_endpoint must use https or loopback http")
+		}
 	}
 
 	if c.Approval.Mode != ModeReadOnly && c.Approval.Mode != ModeAssisted {

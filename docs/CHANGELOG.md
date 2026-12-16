@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.3] - 2026-12-16
+### Added
+- Implemented concrete OpenAI-compatible HTTP advisory explanation client (`privacy.HTTPExplanationClient`) in `internal/privacy/http_client.go` with HTTPS/loopback-HTTP enforcement, redirect blocking (`http.ErrUseLastResponse`), env-var bearer auth (`CloudAIAPIKeyEnv`), bounded `128 KiB` response reading, and control-character output sanitization.
+- Extended `config.PrivacyConfig` and `Config.Validate()` (`internal/config/config.go`) with `cloud_ai_endpoint`, `cloud_ai_model`, `cloud_ai_api_key_env`, and `cloud_ai_timeout`.
+- Wired optional `GuardedAIClient` advisory summarization into `internal/app/runner.go` on notified alerts without altering deterministic recommendations or approval workflows.
+- Added config validation and `httptest.NewServer` security tests in `internal/config/config_test.go` and `internal/privacy/http_client_test.go`.
+
 ## [1.0.2] - 2026-12-16
 ### Added
 - Implemented automatic expired-forecast outcome evaluation (`TrendPredictor.EvaluatePending`) with PID-reuse filtering in `internal/prediction/predictor.go`.
