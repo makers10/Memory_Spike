@@ -1,5 +1,10 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.4] - 2026-12-16
+### Fixed
+- Added `.gitattributes` enforcing `eol=lf` for Go sources and Unix scripts (and `eol=crlf` for `.ps1`) so GitHub Actions `windows-latest` checkouts do not convert `.go` files to CRLF and trip `gofmt -l .` in `scripts/verify.ps1`.
+- Added explicit `$LASTEXITCODE` checks after each `go` command in `scripts/verify.ps1`.
+
 ## [1.0.3] - 2026-12-16
 ### Added
 - Implemented concrete OpenAI-compatible HTTP advisory explanation client (`privacy.HTTPExplanationClient`) in `internal/privacy/http_client.go` with HTTPS/loopback-HTTP enforcement, redirect blocking (`http.ErrUseLastResponse`), env-var bearer auth (`CloudAIAPIKeyEnv`), bounded `128 KiB` response reading, and control-character output sanitization.
