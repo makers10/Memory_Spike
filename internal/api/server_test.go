@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -271,5 +272,59 @@ func TestLocalServerSecurityHeadersAuthAndValidationEdgeCases(t *testing.T) {
 	}
 	if err := auditLog.VerifyIntegrity(context.Background()); err != nil {
 		t.Fatalf("audit integrity after history wipe failed: %v", err)
+	}
+}
+
+type failingRetention struct{}
+
+func (failingRetention) PruneOlderThan(context.Context, time.Time) (int64, error) { return 0, nil }
+func (failingRetention) DeleteAllHistory(context.Context) error {
+	return errors.New("sqlite internal C:\\secret\\path\\db.sqlite locked")
+}
+func (failingRetention) DatabaseSizeBytes(context.Context) (int64, error) { return 0, nil }
+
+func TestLocalServerAuthRateLimitAndSanitizedInternalErrors(t *testing.T) {
+	srv, _, _, _ := setupTestAPI(t, false)
+	h := srv.Handler()
+
+	// BUG-007: Repeated auth failures trigger 429 rate limiting with Retry-After header.
+	for i := 0; i < 20; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		req.RemoteAddr = "127.0.0.1:45678"
+		req.Header.Set("Authorization", "Bearer bad-guess")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i, rec.Code)
+		}
+	}
+	throttledReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	throttledReq.RemoteAddr = "127.0.0.1:45679"
+	throttledReq.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+	throttledRec := httptest.NewRecorder()
+	h.ServeHTTP(throttledRec, throttledReq)
+	if throttledRec.Code != http.StatusTooManyRequests || throttledRec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("expected 429 with Retry-After: 60 after 20 failures, got %d headers=%+v", throttledRec.Code, throttledRec.Header())
+	}
+
+	// BUG-008: Internal errors must NOT leak DB file paths or internal error strings.
+	cfg := config.DefaultConfig()
+	cfg.API.ReadOnly = false
+	errSrv, err := api.NewLocalServer(api.Dependencies{
+		Config:    cfg,
+		Retention: failingRetention{},
+	})
+	if err != nil {
+		t.Fatalf("NewLocalServer: %v", err)
+	}
+	errReq := httptest.NewRequest(http.MethodPost, "/api/v1/history/delete", bytes.NewBufferString(`{"confirm":true,"actor":"op"}`))
+	errReq.Header.Set("Authorization", "Bearer "+errSrv.AuthToken())
+	errRec := httptest.NewRecorder()
+	errSrv.Handler().ServeHTTP(errRec, errReq)
+	if errRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", errRec.Code)
+	}
+	if strings.Contains(errRec.Body.String(), "sqlite") || strings.Contains(errRec.Body.String(), "secret") {
+		t.Fatalf("internal error detail leaked in HTTP 500 body: %s", errRec.Body.String())
 	}
 }

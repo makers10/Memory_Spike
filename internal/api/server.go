@@ -57,6 +57,9 @@ type LocalServer struct {
 	mu         sync.Mutex
 	srv        *http.Server
 	listenAddr string
+
+	authMu    sync.Mutex
+	authFails map[string][]time.Time
 }
 
 // NewLocalServer creates a LocalServer configured from Dependencies.
@@ -77,6 +80,7 @@ func NewLocalServer(deps Dependencies) (*LocalServer, error) {
 		deps:      deps,
 		authToken: token,
 		logger:    deps.Logger,
+		authFails: make(map[string][]time.Time),
 	}
 	s.handler = s.buildRouter()
 	return s, nil
@@ -174,11 +178,18 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'")
 		next.ServeHTTP(w, r)
 	})
 }
+
+const (
+	authFailureWindow = time.Minute
+	maxAuthFailures   = 20
+	maxTrackedAuthIPs = 1024
+)
 
 func (s *LocalServer) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,19 +197,84 @@ func (s *LocalServer) requireAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		clientKey := authClientKey(r.RemoteAddr)
+		if s.isAuthRateLimited(clientKey) {
+			w.Header().Set("Retry-After", "60")
+			writeJSONError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
+			return
+		}
 		hdr := r.Header.Get("Authorization")
 		const prefix = "Bearer "
 		if !strings.HasPrefix(hdr, prefix) {
+			s.recordAuthFailure(clientKey, r.URL.Path)
 			writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
 			return
 		}
 		got := strings.TrimPrefix(hdr, prefix)
 		if len(got) == 0 || subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
+			s.recordAuthFailure(clientKey, r.URL.Path)
 			writeJSONError(w, http.StatusUnauthorized, "invalid bearer token")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func authClientKey(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if remoteAddr == "" {
+		return "unknown"
+	}
+	return remoteAddr
+}
+
+func (s *LocalServer) isAuthRateLimited(key string) bool {
+	cutoff := time.Now().UTC().Add(-authFailureWindow)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	recent := pruneOldTimes(s.authFails[key], cutoff)
+	if len(recent) == 0 {
+		delete(s.authFails, key)
+		return false
+	}
+	s.authFails[key] = recent
+	return len(recent) >= maxAuthFailures
+}
+
+func (s *LocalServer) recordAuthFailure(key, path string) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-authFailureWindow)
+	s.authMu.Lock()
+	if _, ok := s.authFails[key]; !ok && len(s.authFails) >= maxTrackedAuthIPs {
+		for k, times := range s.authFails {
+			if len(pruneOldTimes(times, cutoff)) == 0 || len(s.authFails) >= maxTrackedAuthIPs {
+				delete(s.authFails, k)
+				if len(s.authFails) < maxTrackedAuthIPs {
+					break
+				}
+			}
+		}
+	}
+	recent := append(pruneOldTimes(s.authFails[key], cutoff), now)
+	s.authFails[key] = recent
+	count := len(recent)
+	s.authMu.Unlock()
+
+	s.logger.Warn("api authentication failed", "client", key, "path", path, "failures_in_window", count)
+}
+
+func pruneOldTimes(times []time.Time, cutoff time.Time) []time.Time {
+	idx := 0
+	for idx < len(times) && times[idx].Before(cutoff) {
+		idx++
+	}
+	if idx == 0 {
+		return times
+	}
+	return times[idx:]
 }
 
 func (s *LocalServer) requireMutable(next http.Handler) http.Handler {
@@ -274,7 +350,8 @@ func (s *LocalServer) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.deps.AlertManager.ListActive(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.logger.Error("list active alerts failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -289,7 +366,8 @@ func (s *LocalServer) handleListIncidents(w http.ResponseWriter, r *http.Request
 	limit := parseLimit(r.URL.Query().Get("limit"), 50)
 	items, err := s.deps.IncidentStore.ListIncidents(r.Context(), includeDismissed, limit)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.logger.Error("list incidents failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -302,7 +380,8 @@ func (s *LocalServer) handleListApprovals(w http.ResponseWriter, r *http.Request
 	}
 	items, err := s.deps.Gateway.ListPending(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.logger.Error("list pending approvals failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -316,7 +395,8 @@ func (s *LocalServer) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimit(r.URL.Query().Get("limit"), 100)
 	items, err := s.deps.AuditLogger.Query(r.Context(), time.Time{}, limit)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.logger.Error("query audit log failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -426,7 +506,8 @@ func (s *LocalServer) handleDeleteHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.deps.Retention.DeleteAllHistory(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.logger.Error("delete all history failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	if s.deps.AuditLogger != nil {
