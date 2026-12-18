@@ -327,4 +327,27 @@ func TestLocalServerAuthRateLimitAndSanitizedInternalErrors(t *testing.T) {
 	if strings.Contains(errRec.Body.String(), "sqlite") || strings.Contains(errRec.Body.String(), "secret") {
 		t.Fatalf("internal error detail leaked in HTTP 500 body: %s", errRec.Body.String())
 	}
+
+	// Strict CSP without unsafe-inline, WCAG form label, and embedded /app.js & /styles.css assets.
+	dashReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	if csp := dashRec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "unsafe-inline") || !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("expected strict CSP without unsafe-inline, got %q", csp)
+	}
+	if dashRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy no-referrer, got %q", dashRec.Header().Get("Referrer-Policy"))
+	}
+	body := dashRec.Body.String()
+	if !strings.Contains(body, `<label for="token">`) || !strings.Contains(body, `<main>`) || !strings.Contains(body, `aria-live="polite"`) {
+		t.Fatalf("expected accessible label, main landmark, and aria-live in dashboard HTML")
+	}
+	for _, asset := range []string{"/styles.css", "/app.js"} {
+		aReq := httptest.NewRequest(http.MethodGet, asset, nil)
+		aRec := httptest.NewRecorder()
+		h.ServeHTTP(aRec, aReq)
+		if aRec.Code != http.StatusOK || len(aRec.Body.Bytes()) == 0 {
+			t.Fatalf("expected embedded asset %s 200 non-empty, got %d", asset, aRec.Code)
+		}
+	}
 }

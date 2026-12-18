@@ -159,6 +159,8 @@ func (s *LocalServer) Shutdown(ctx context.Context) error {
 func (s *LocalServer) buildRouter() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handleDashboard)
+	mux.HandleFunc("GET /styles.css", s.handleStaticAsset("styles.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("GET /app.js", s.handleStaticAsset("app.js", "application/javascript; charset=utf-8"))
 	mux.Handle("GET /api/v1/health", s.requireAuth(http.HandlerFunc(s.handleHealth)))
 	mux.Handle("GET /api/v1/snapshot", s.requireAuth(http.HandlerFunc(s.handleSnapshot)))
 	mux.Handle("GET /api/v1/alerts", s.requireAuth(http.HandlerFunc(s.handleListAlerts)))
@@ -180,7 +182,7 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -300,6 +302,19 @@ func (s *LocalServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+func (s *LocalServer) handleStaticAsset(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		raw, err := dashboard.FS.ReadFile(name)
+		if err != nil {
+			http.NotFound(w, nil)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}
 }
 
 func (s *LocalServer) handleHealth(w http.ResponseWriter, _ *http.Request) {

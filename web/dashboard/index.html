@@ -4,41 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MemGuard — Local System Monitor</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --warn: #f59e0b;
-      --danger: #ef4444;
-      --ok: #22c55e;
-      --border: #334155;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; padding: 20px; font-family: system-ui, -apple-system, sans-serif;
-      background: var(--bg); color: var(--text); line-height: 1.45;
-    }
-    header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 20px; }
-    h1 { margin: 0; font-size: 1.4rem; }
-    .badge { padding: 3px 8px; border-radius: 6px; font-size: 0.78rem; border: 1px solid var(--border); background: var(--card); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 18px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
-    .metric-val { font-size: 1.5rem; font-weight: 700; margin-top: 4px; }
-    .muted { color: var(--muted); font-size: 0.85rem; }
-    input, button {
-      background: #0b1220; color: var(--text); border: 1px solid var(--border);
-      border-radius: 6px; padding: 6px 10px; font-size: 0.85rem;
-    }
-    button { cursor: pointer; background: #1d4ed8; border-color: #2563eb; }
-    button.secondary { background: var(--card); border-color: var(--border); }
-    section { margin-bottom: 20px; }
-    pre { white-space: pre-wrap; word-break: break-word; font-size: 0.8rem; background: #0b1220; padding: 10px; border-radius: 6px; }
-    .item { border-top: 1px solid var(--border); padding: 10px 0; }
-    .item:first-child { border-top: 0; }
-  </style>
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header>
@@ -46,107 +12,44 @@
       <h1>Memory_Spike (MemGuard)</h1>
       <div class="muted">MONITOR &rarr; INVESTIGATE &rarr; EXPLAIN &rarr; RECOMMEND &rarr; USER APPROVAL</div>
     </div>
-    <div style="display:flex; gap:8px; align-items:center;">
-      <input id="token" type="password" placeholder="Bearer token">
-      <button onclick="refreshAll()">Refresh</button>
-      <span id="modeBadge" class="badge">mode: --</span>
+    <div class="controls">
+      <label for="token">Bearer Token</label>
+      <input id="token" type="password" placeholder="Enter API bearer token" autocomplete="off">
+      <button id="refreshBtn" type="button">Refresh</button>
+      <span id="modeBadge" class="badge" aria-live="polite">mode: --</span>
     </div>
   </header>
 
-  <div class="grid">
-    <div class="card"><div class="muted">System RAM Pressure</div><div id="ramPct" class="metric-val">--</div><div id="ramDetail" class="muted">--</div></div>
-    <div class="card"><div class="muted">Swap Used</div><div id="swapVal" class="metric-val">--</div><div id="cpuVal" class="muted">CPU: --</div></div>
-    <div class="card"><div class="muted">MemGuard Overhead</div><div id="selfMem" class="metric-val">--</div><div id="selfHealth" class="muted">Health: --</div></div>
-    <div class="card"><div class="muted">Tracked Processes</div><div id="procCount" class="metric-val">--</div><div id="alertCount" class="muted">Active Alerts: --</div></div>
-  </div>
+  <div id="statusBanner" class="status-banner hidden" role="alert" aria-live="polite"></div>
 
-  <section class="card">
-    <h2 style="margin-top:0; font-size:1.1rem;">Active Alerts &amp; Explainable Recommendations</h2>
-    <div id="alertsBox" class="muted">Enter bearer token and click Refresh.</div>
-  </section>
+  <main>
+    <div class="grid">
+      <div class="card"><div class="muted">System RAM Pressure</div><div id="ramPct" class="metric-val">--</div><div id="ramDetail" class="muted">--</div></div>
+      <div class="card"><div class="muted">Swap Used</div><div id="swapVal" class="metric-val">--</div><div id="cpuVal" class="muted">CPU: --</div></div>
+      <div class="card"><div class="muted">MemGuard Overhead</div><div id="selfMem" class="metric-val">--</div><div id="selfHealth" class="muted">Health: --</div></div>
+      <div class="card"><div class="muted">Tracked Processes</div><div id="procCount" class="metric-val">--</div><div id="alertCount" class="muted">Active Alerts: --</div></div>
+      <div class="card"><div class="muted">Evaluated Forecasts</div><div id="predEval" class="metric-val">--</div><div id="predErrDetail" class="muted">Mean abs err: --</div></div>
+    </div>
 
-  <section class="card">
-    <h2 style="margin-top:0; font-size:1.1rem;">Pending User Approvals</h2>
-    <div id="approvalsBox" class="muted">--</div>
-  </section>
+    <section class="card" aria-live="polite">
+      <div class="section-header">
+        <h2>Active Alerts &amp; Explainable Recommendations</h2>
+        <button id="deleteHistoryBtn" type="button" class="danger" disabled>Delete History</button>
+      </div>
+      <div id="alertsBox" class="muted">Enter bearer token and click Refresh.</div>
+    </section>
 
-  <section class="card">
-    <h2 style="margin-top:0; font-size:1.1rem;">Recent Audit Log</h2>
-    <div id="auditBox" class="muted">--</div>
-  </section>
+    <section class="card" aria-live="polite">
+      <h2>Pending User Approvals</h2>
+      <div id="approvalsBox" class="muted">--</div>
+    </section>
 
-  <script>
-    const tokEl = document.getElementById('token');
-    tokEl.value = sessionStorage.getItem('mg_token') || '';
-    tokEl.addEventListener('change', () => sessionStorage.setItem('mg_token', tokEl.value.trim()));
+    <section class="card" aria-live="polite">
+      <h2>Recent Audit Log</h2>
+      <div id="auditBox" class="muted">--</div>
+    </section>
+  </main>
 
-    async function api(path, opts = {}) {
-      const token = tokEl.value.trim();
-      const headers = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
-      if (token) headers['Authorization'] = 'Bearer ' + token;
-      const res = await fetch(path, Object.assign({}, opts, { headers }));
-      if (!res.ok) throw new Error(res.status + ' ' + (await res.text()));
-      return res.json();
-    }
-
-    function fmtMiB(bytes) { return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'; }
-    function esc(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    }
-
-    async function refreshAll() {
-      try {
-        const [health, snap, alerts, approvals, audit] = await Promise.all([
-          api('/api/v1/health'),
-          api('/api/v1/snapshot'),
-          api('/api/v1/alerts'),
-          api('/api/v1/approvals'),
-          api('/api/v1/audit?limit=15')
-        ]);
-        document.getElementById('modeBadge').textContent =
-          'mode: ' + health.approval_mode + ' | api_ro: ' + health.api_read_only + ' | local_only: ' + health.local_only;
-        document.getElementById('selfMem').textContent = fmtMiB(health.self_metrics.memory_bytes || 0);
-        document.getElementById('selfHealth').textContent =
-          'Collector healthy: ' + health.collector_health.healthy + ' | Goroutines: ' + (health.self_metrics.goroutines || 0);
-
-        if (snap && snap.system) {
-          const m = snap.system.memory;
-          document.getElementById('ramPct').textContent = (m.memory_pressure_percent || 0).toFixed(1) + '%';
-          document.getElementById('ramDetail').textContent = fmtMiB(m.used_ram_bytes) + ' / ' + fmtMiB(m.total_ram_bytes);
-          document.getElementById('swapVal').textContent = fmtMiB(m.swap_used_bytes || 0);
-          document.getElementById('cpuVal').textContent = 'CPU: ' + (snap.system.cpu_usage_percent || 0).toFixed(1) + '%';
-          document.getElementById('procCount').textContent = (snap.processes || []).length;
-        }
-
-        const alertList = alerts.items || [];
-        document.getElementById('alertCount').textContent = 'Active Alerts: ' + alertList.length;
-        document.getElementById('alertsBox').innerHTML = alertList.length === 0
-          ? '<span class="muted">No active memory anomalies.</span>'
-          : alertList.map(a => `
-            <div class="item">
-              <strong>${esc(a.recommendation.what_happened)}</strong>
-              <div class="muted">Memory: ${esc(a.recommendation.memory_consumed)} | Baseline: ${esc(a.recommendation.baseline_comparison)}</div>
-              <div class="muted">Why unusual: ${esc(a.recommendation.why_considered_unusual)}</div>
-              <pre>${esc((a.recommendation.supporting_evidence || []).join('\n'))}\nUncertain: ${esc((a.recommendation.what_is_uncertain || []).join('; '))}</pre>
-            </div>`).join('');
-
-        const propList = approvals.items || [];
-        document.getElementById('approvalsBox').innerHTML = propList.length === 0
-          ? '<span class="muted">No pending approval proposals.</span>'
-          : propList.map(p => `
-            <div class="item">
-              <strong>${esc(p.summary)}</strong> (PID ${esc(p.target_process.pid)} - ${esc(p.target_process.name)})
-              <div class="muted">Impact: ${esc(p.expected_impact)} | Risks: ${esc(p.possible_risks)}</div>
-            </div>`).join('');
-
-        const auditList = audit.items || [];
-        document.getElementById('auditBox').innerHTML = auditList.length === 0
-          ? '<span class="muted">No audit entries recorded yet.</span>'
-          : auditList.map(e => `<div class="item"><code>${esc(e.timestamp)}</code> <strong>${esc(e.type)}</strong> (${esc(e.actor)}): ${esc(e.summary)}</div>`).join('');
-      } catch (err) {
-        document.getElementById('alertsBox').innerHTML = '<span style="color:var(--danger)">API error: ' + esc(err.message) + '</span>';
-      }
-    }
-  </script>
+  <script src="/app.js"></script>
 </body>
 </html>
