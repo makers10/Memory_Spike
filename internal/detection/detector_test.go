@@ -324,3 +324,29 @@ func TestDetectorBoundsTrackedProcessesToMaxTrackedProcesses(t *testing.T) {
 		t.Fatalf("Evaluate bounded: %v", err)
 	}
 }
+
+func BenchmarkStatisticalDetectorEvaluate(b *testing.B) {
+	cfg := testDetectionConfig()
+	det := detection.NewStatisticalDetector(cfg, detection.Options{})
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	procs := make([]metrics.ProcessMetrics, 0, 100)
+	for i := 0; i < 100; i++ {
+		procs = append(procs, metrics.ProcessMetrics{
+			Identity:  metrics.ProcessIdentity{PID: int32(1000 + i), PPID: 1, Name: "bench", StartTime: t0, AppKey: "bench"},
+			Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(64 * mib), PrimaryKind: metrics.MetricRSS},
+			SampledAt: t0,
+		})
+	}
+	snap := metrics.MetricSnapshot{CollectedAt: t0, Processes: procs}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap.CollectedAt = t0.Add(time.Duration(i) * time.Second)
+		if _, err := det.Evaluate(ctx, snap); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

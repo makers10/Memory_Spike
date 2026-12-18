@@ -1,5 +1,16 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.7] - 2026-12-18
+### Fixed
+- **BUG-002 (`internal/privacy/policy.go`):** Hardened `StrictRedactor` to redact quoted secret parameters, URL credentials, extended secret keys, and spaced Windows/POSIX home paths.
+- **BUG-003 (`internal/app/runner.go`):** Moved Cloud AI `Explain` calls onto a bounded asynchronous `aiAdvisoryDispatcher` worker so external LLM latency never stalls `system_snapshot`.
+- **BUG-004 & LOW-003 (`internal/app/runner.go`):** Persisted ephemeral default API bearer tokens to a restrictive `0600` `api.token` file cleaned up on shutdown, and bounded `HealthProvider` context duration.
+- **BUG-005 & BUG-009 (`internal/baseline`, `internal/approval`, `internal/alerting`, `internal/detection`):** Bounded all in-memory maps (`windows`, `proposals`, `byID`/`byDedupe`, `trackers`) and clamped future `ActionProposal.CreatedAt` against TTL extension.
+- **BUG-006 (`internal/storage/sqlite.go`, `internal/app/runner.go`):** Enforced `MaxDatabaseSizeMB` runtime pruning/compaction, pruned old `incidents`/`recommendations` in `PruneOlderThan`, and separated WAL read pool (`readDB`) from writer pool.
+- **BUG-007 & BUG-008 (`internal/api/server.go`):** Added sliding-window `429` auth-failure rate limiting, `Referrer-Policy: no-referrer`, and sanitized HTTP `500` error responses.
+- **Dashboard CSP, WCAG & LOW-001/LOW-002 (`web/dashboard`, `internal/api/server.go`):** Extracted `styles.css` and `app.js` to eliminate `'unsafe-inline'` CSP, added `<label>`, `<main>`, `aria-live`, `NaN`-safe formatting, stale-card cleanup on error, prediction-error display, and interactive action controls.
+- **LOW-004 (`internal/audit/file_logger.go`) & Benchmarks (`internal/detection/detector_test.go`):** Converted `VerifyIntegrity` to constant-memory streaming verification and added `BenchmarkStatisticalDetectorEvaluate`.
+
 ## [1.0.6] - 2026-12-18
 ### Fixed
 - Resolved BUG-001 where `POST /api/v1/history/delete` cleared SQLite tables without purging in-memory state, allowing `learner.Flush` / `batcher.Flush` to resurrect wiped baselines and snapshots.

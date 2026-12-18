@@ -155,16 +155,43 @@ func (l *FileLogger) Query(ctx context.Context, since time.Time, limit int) ([]R
 	return out, nil
 }
 
-// VerifyIntegrity validates the SHA-256 hash chain across all persisted audit entries.
+// VerifyIntegrity streams the audit log line-by-line to validate the SHA-256 hash chain
+// across all persisted entries in O(1) memory.
 func (l *FileLogger) VerifyIntegrity(ctx context.Context) error {
-	records, err := l.Query(ctx, time.Time{}, 1_000_000)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	f, err := os.Open(l.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open audit log for verify: %w", err)
+	}
+	defer f.Close()
+
 	expectedPrev := "genesis"
-	for i, rec := range records {
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	idx := 0
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		text := scanner.Bytes()
+		if len(text) == 0 {
+			continue
+		}
+		var rec Record
+		if err := json.Unmarshal(text, &rec); err != nil {
+			return fmt.Errorf("decode audit record at entry %d: %w", idx, err)
+		}
 		if rec.Metadata["prev_hash"] != expectedPrev {
-			return fmt.Errorf("audit chain broken at entry %d (%s): prev_hash mismatch", i, rec.EventID)
+			return fmt.Errorf("audit chain broken at entry %d (%s): prev_hash mismatch", idx, rec.EventID)
 		}
 		recordedHash := rec.Metadata["hash"]
 		clone := rec
@@ -177,9 +204,13 @@ func (l *FileLogger) VerifyIntegrity(ctx context.Context) error {
 		clone.Metadata = cloneMeta
 		computed := computeRecordHash(clone)
 		if recordedHash != computed {
-			return fmt.Errorf("audit hash mismatch at entry %d (%s)", i, rec.EventID)
+			return fmt.Errorf("audit hash mismatch at entry %d (%s)", idx, rec.EventID)
 		}
 		expectedPrev = recordedHash
+		idx++
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan audit log for verify: %w", err)
 	}
 	return nil
 }
