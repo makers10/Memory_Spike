@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.8] - 2026-12-18
+### Fixed
+- **LOW-004 (`internal/audit/file_logger.go`):** Added size-based JSONL log rotation (`NewFileLoggerWithOptions`, default `50 MiB`) preserving continuous SHA-256 hash chaining and verification across rotated archive segments.
+- **LOW-005 (`internal/api/server.go`):** Passed incoming `*http.Request` to `http.NotFound` in static asset serving and validated JSON payloads on `POST /api/v1/approvals/{id}/execute`.
+- **LOW-006 (`web/dashboard/index.html`, `web/dashboard/app.js`):** Added a 10-second auto-refresh toggle with automatic backoff on `401`/`429` responses.
+- **LOW-007 (`internal/app/runner.go`):** Applied `StrictRedactor.RedactText` to structured recommendation summaries emitted to local application logs.
+
 ## [1.0.7] - 2026-12-18
 ### Fixed
 - **BUG-002 (`internal/privacy/policy.go`):** Hardened `StrictRedactor` to redact quoted secret parameters, URL credentials, extended secret keys, and spaced Windows/POSIX home paths.

@@ -157,6 +157,7 @@ func Run(
 	if !privacyPolicy.IsLocalOnly() {
 		logger.Warn("privacy local_only is disabled; external features remain advisory only")
 	}
+	redactor := privacy.NewStrictRedactor(cfg.Privacy)
 	var aiDispatcher *aiAdvisoryDispatcher
 	if cfg.Privacy.CloudAIEnabled && cfg.Privacy.CloudAIEndpoint != "" {
 		httpClient, aiErr := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{
@@ -168,7 +169,7 @@ func Run(
 		if aiErr != nil {
 			logger.Warn("cloud AI explanation client disabled due to configuration error", "error", aiErr)
 		} else {
-			aiClient := privacy.NewGuardedAIClient(privacyPolicy, privacy.NewStrictRedactor(cfg.Privacy), httpClient)
+			aiClient := privacy.NewGuardedAIClient(privacyPolicy, redactor, httpClient)
 			aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
 			logger.Info("cloud AI advisory client configured", "provider", cfg.Privacy.CloudAIProvider)
 		}
@@ -215,7 +216,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL, aiDispatcher)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL, redactor, aiDispatcher)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -390,6 +391,7 @@ func investigateRecommendAndAlert(
 	alertMgr alerting.Manager,
 	gateway approval.Gateway,
 	approvalTTL time.Duration,
+	redactor *privacy.StrictRedactor,
 	aiDispatcher *aiAdvisoryDispatcher,
 ) {
 	for _, sig := range sigs {
@@ -457,6 +459,10 @@ func investigateRecommendAndAlert(
 				}
 			}
 		}
+		loggedSummary := rec.WhatHappened
+		if redactor != nil {
+			loggedSummary = redactor.RedactText(loggedSummary)
+		}
 		logger.Info("investigation and recommendation completed",
 			"service", serviceName,
 			"incident_id", rep.IncidentID,
@@ -466,7 +472,7 @@ func investigateRecommendAndAlert(
 			"pid", sig.Process.PID,
 			"app_key", sig.Process.AppKey,
 			"leak_verdict", assess.Verdict,
-			"what_happened", rec.WhatHappened,
+			"what_happened", loggedSummary,
 			"suggested_actions", len(rec.SuggestedActions),
 		)
 		if notify && aiDispatcher != nil {
