@@ -18,6 +18,8 @@ type Store interface {
 	GetBaseline(ctx context.Context, appKey string, kind metrics.MemoryMetricKind, bucketHour *int) (Baseline, error)
 }
 
+const defaultMaxBaselineBuckets = 2000
+
 type bucketKey struct {
 	appKey     string
 	metricKind metrics.MemoryMetricKind
@@ -194,9 +196,31 @@ func (l *StatisticalLearner) Reset() {
 	l.windows = make(map[bucketKey]*sampleWindow)
 }
 
+func (l *StatisticalLearner) evictOldestBucketLocked() {
+	var victim bucketKey
+	var victimTime time.Time
+	victimDirty := true
+	found := false
+
+	for k, w := range l.windows {
+		if !found || (!w.dirty && victimDirty) || (w.dirty == victimDirty && w.lastAt.Before(victimTime)) {
+			victim = k
+			victimTime = w.lastAt
+			victimDirty = w.dirty
+			found = true
+		}
+	}
+	if found {
+		delete(l.windows, victim)
+	}
+}
+
 func (l *StatisticalLearner) recordLocked(k bucketKey, val uint64, ts time.Time, seeded *Baseline) {
 	w, exists := l.windows[k]
 	if !exists {
+		if len(l.windows) >= defaultMaxBaselineBuckets {
+			l.evictOldestBucketLocked()
+		}
 		w = &sampleWindow{firstAt: ts, lastAt: ts}
 		if seeded != nil {
 			w.priorCount = seeded.SampleCount

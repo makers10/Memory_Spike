@@ -24,6 +24,8 @@ var (
 	ErrUnsupportedAction   = errors.New("no allowlisted executor registered for action kind")
 )
 
+const defaultMaxProposals = 1000
+
 type proposalEntry struct {
 	proposal ActionProposal
 	status   DecisionStatus
@@ -89,7 +91,7 @@ func (g *SafeGateway) Propose(ctx context.Context, proposal ActionProposal) erro
 	}
 
 	now := g.nowFn()
-	if proposal.CreatedAt.IsZero() {
+	if proposal.CreatedAt.IsZero() || proposal.CreatedAt.After(now) {
 		proposal.CreatedAt = now
 	}
 	maxExp := proposal.CreatedAt.Add(g.cfg.ApprovalTTL)
@@ -101,6 +103,9 @@ func (g *SafeGateway) Propose(ctx context.Context, proposal ActionProposal) erro
 	if _, exists := g.proposals[proposal.ProposalID]; exists {
 		g.mu.Unlock()
 		return fmt.Errorf("duplicate proposal_id %q", proposal.ProposalID)
+	}
+	if len(g.proposals) >= defaultMaxProposals {
+		g.evictOldestProposalLocked(now)
 	}
 	g.proposals[proposal.ProposalID] = &proposalEntry{
 		proposal: proposal,
@@ -334,6 +339,26 @@ func (g *SafeGateway) ListPending(ctx context.Context) ([]ActionProposal, error)
 		return out[i].CreatedAt.Before(out[j].CreatedAt)
 	})
 	return out, nil
+}
+
+func (g *SafeGateway) evictOldestProposalLocked(now time.Time) {
+	var victimID string
+	var victimTime time.Time
+	victimInactive := false
+	found := false
+
+	for id, entry := range g.proposals {
+		inactive := entry.status != StatusPending || !now.Before(entry.proposal.ExpiresAt)
+		if !found || (inactive && !victimInactive) || (inactive == victimInactive && entry.proposal.CreatedAt.Before(victimTime)) {
+			victimID = id
+			victimTime = entry.proposal.CreatedAt
+			victimInactive = inactive
+			found = true
+		}
+	}
+	if found {
+		delete(g.proposals, victimID)
+	}
 }
 
 func (g *SafeGateway) writeAudit(ctx context.Context, rec audit.Record) {

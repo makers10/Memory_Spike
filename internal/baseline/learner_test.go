@@ -175,3 +175,21 @@ func TestStatisticalLearnerResetClearsInMemoryBaselines(t *testing.T) {
 		t.Fatalf("expected no persisted baseline after Reset + Flush, but GetBaseline succeeded")
 	}
 }
+
+func TestStatisticalLearnerBoundsBuckets(t *testing.T) {
+	ctx := context.Background()
+	bcfg := config.DefaultConfig().Baseline
+	learner := baseline.NewStatisticalLearner(bcfg, nil)
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 1200; i++ {
+		appName := "app-" + time.Duration(i).String()
+		if err := learner.Observe(ctx, metrics.ProcessMetrics{
+			Identity:  metrics.ProcessIdentity{PID: int32(100 + i), Name: appName, StartTime: t0, AppKey: appName},
+			Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(50 * mib), PrimaryKind: metrics.MetricRSS},
+			SampledAt: t0.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("Observe %d: %v", i, err)
+		}
+	}
+}

@@ -271,3 +271,53 @@ func TestSafeGatewaySecurityBoundariesAndValidation(t *testing.T) {
 		t.Fatalf("audit integrity failed: %v", err)
 	}
 }
+
+func TestSafeGatewayClampsFutureCreatedAtAndBoundsProposals(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	clk := &fakeClock{now: t0}
+
+	target := metrics.ProcessIdentity{PID: 404, PPID: 1, Name: "worker", StartTime: t0.Add(-time.Hour), AppKey: "worker"}
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		{Processes: []metrics.ProcessMetrics{{Identity: target, Memory: metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(32 * 1024 * 1024), PrimaryKind: metrics.MetricRSS}}}},
+	})
+	cfg := config.DefaultConfig().Approval
+	cfg.ApprovalTTL = 5 * time.Minute
+	gw := approval.NewSafeGateway(cfg, process.NewLiveIdentityValidator(mc), nil, approval.DefaultReadOnlyExecutors(mc), clk.Now)
+
+	// BUG-009: A future CreatedAt must be clamped to now so ApprovalTTL cannot be extended.
+	futureProp := approval.ActionProposal{
+		ProposalID:     "future-prop",
+		IncidentID:     "inc-fut",
+		ActionKind:     "observe_trend",
+		TargetProcess:  target,
+		Summary:        "Future test",
+		ExpectedImpact: "None",
+		PossibleRisks:  "None",
+		ReadOnly:       true,
+		CreatedAt:      t0.Add(2 * time.Hour),
+		ExpiresAt:      t0.Add(3 * time.Hour),
+	}
+	if err := gw.Propose(ctx, futureProp); err != nil {
+		t.Fatalf("Propose future-prop: %v", err)
+	}
+	clk.now = t0.Add(6 * time.Minute)
+	if err := gw.Decide(ctx, approval.ApprovalDecision{ProposalID: "future-prop", Status: approval.StatusApproved, ApprovedBy: "op"}); !errors.Is(err, approval.ErrApprovalStale) {
+		t.Fatalf("expected future CreatedAt to be clamped and expire after 5m TTL, got %v", err)
+	}
+
+	// BUG-005: Proposing >1000 proposals remains bounded and succeeds without unbounded growth.
+	for i := 0; i < 1050; i++ {
+		p := futureProp
+		p.ProposalID = "bulk-" + string(rune('A'+i%26)) + "-" + time.Duration(i).String()
+		p.CreatedAt = t0.Add(6 * time.Minute)
+		p.ExpiresAt = time.Time{}
+		if err := gw.Propose(ctx, p); err != nil {
+			t.Fatalf("Propose bulk %d: %v", i, err)
+		}
+	}
+	pending, err := gw.ListPending(ctx)
+	if err != nil || len(pending) > 1000 {
+		t.Fatalf("expected pending bounded <= 1000, got %d err=%v", len(pending), err)
+	}
+}

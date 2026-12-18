@@ -150,6 +150,9 @@ func (d *StatisticalDetector) Reset() {
 func (d *StatisticalDetector) getOrResetTrackerLocked(proc metrics.ProcessMetrics, now time.Time) *processState {
 	st, exists := d.trackers[proc.Identity.PID]
 	if !exists || !st.identity.Matches(proc.Identity) || st.metricKind != proc.Memory.PrimaryKind {
+		if !exists && d.cfg.MaxTrackedProcesses > 0 && len(d.trackers) >= d.cfg.MaxTrackedProcesses {
+			d.evictTrackerLocked()
+		}
 		ts := proc.SampledAt
 		if ts.IsZero() {
 			ts = now
@@ -175,6 +178,30 @@ func (d *StatisticalDetector) pruneMissingTrackersLocked(seenPIDs map[int32]stru
 		if st.missingTicks >= defaultMissEvictLimit {
 			delete(d.trackers, pid)
 		}
+	}
+}
+
+func (d *StatisticalDetector) evictTrackerLocked() {
+	var victimPID int32
+	var victimTime time.Time
+	victimMissing := -1
+	victimActive := true
+	found := false
+
+	for pid, st := range d.trackers {
+		if !found ||
+			st.missingTicks > victimMissing ||
+			(st.missingTicks == victimMissing && !st.activeAlert && victimActive) ||
+			(st.missingTicks == victimMissing && st.activeAlert == victimActive && st.firstSeenAt.Before(victimTime)) {
+			victimPID = pid
+			victimTime = st.firstSeenAt
+			victimMissing = st.missingTicks
+			victimActive = st.activeAlert
+			found = true
+		}
+	}
+	if found {
+		delete(d.trackers, victimPID)
 	}
 }
 

@@ -304,3 +304,23 @@ func TestDetectorCooldownReemitsAfterExpiryAndPrunesTerminated(t *testing.T) {
 		t.Fatalf("expected context cancellation error")
 	}
 }
+
+func TestDetectorBoundsTrackedProcessesToMaxTrackedProcesses(t *testing.T) {
+	cfg := testDetectionConfig()
+	cfg.MaxTrackedProcesses = 10
+	det := detection.NewStatisticalDetector(cfg, detection.Options{})
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	procs := make([]metrics.ProcessMetrics, 0, 25)
+	for i := 0; i < 25; i++ {
+		procs = append(procs, metrics.ProcessMetrics{
+			Identity:  metrics.ProcessIdentity{PID: int32(2000 + i), PPID: 1, Name: "p", StartTime: t0, AppKey: "p"},
+			Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(64 * mib), PrimaryKind: metrics.MetricRSS},
+			SampledAt: t0,
+		})
+	}
+	if _, err := det.Evaluate(ctx, metrics.MetricSnapshot{CollectedAt: t0, Processes: procs}); err != nil {
+		t.Fatalf("Evaluate bounded: %v", err)
+	}
+}

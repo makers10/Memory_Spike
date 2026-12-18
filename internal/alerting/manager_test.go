@@ -106,3 +106,24 @@ func TestLifecycleManagerDedupeCooldownDismissAndRecovery(t *testing.T) {
 		t.Fatalf("expected 4 total notifications (init, esc, reused, recovery), got %d", len(spy.alerts))
 	}
 }
+
+func TestLifecycleManagerBoundsStoredAlerts(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	mgr := alerting.NewLifecycleManager(alerting.ManagerOptions{Cooldown: time.Minute})
+
+	for i := 0; i < 1100; i++ {
+		id := metrics.ProcessIdentity{PID: int32(1000 + i), PPID: 1, Name: "ephemeral", StartTime: t0, AppKey: "ephemeral"}
+		sig := detection.Signal{Process: id, Classification: detection.ClassTemporarySpike, DetectedAt: t0.Add(time.Duration(i) * time.Second)}
+		if _, _, err := mgr.Process(ctx, sig, recommendation.Recommendation{ID: "rec", IncidentID: "inc"}); err != nil {
+			t.Fatalf("Process %d: %v", i, err)
+		}
+	}
+	active, err := mgr.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	if len(active) > 1000 {
+		t.Fatalf("expected active alerts bounded <= 1000, got %d", len(active))
+	}
+}

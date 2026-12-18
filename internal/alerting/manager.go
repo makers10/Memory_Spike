@@ -15,6 +15,8 @@ import (
 	"github.com/memory-spike/memguard/internal/recommendation"
 )
 
+const defaultMaxAlerts = 1000
+
 // DismissHook persists incident dismissal state when a user dismisses an alert.
 type DismissHook func(ctx context.Context, incidentID string, reason string, at time.Time) error
 
@@ -114,6 +116,9 @@ func (m *LifecycleManager) Process(
 		return snap, true, nil
 	}
 
+	if len(m.byID) >= defaultMaxAlerts {
+		m.evictOldestAlertLocked()
+	}
 	m.seq++
 	id := fmt.Sprintf("alert-%d-%d", signal.Process.PID, m.seq)
 	a := &Alert{
@@ -195,6 +200,24 @@ func (m *LifecycleManager) Reset() {
 	m.byDedupe = make(map[string]*Alert)
 	m.byID = make(map[string]*Alert)
 	m.seq = 0
+}
+
+func (m *LifecycleManager) evictOldestAlertLocked() {
+	var victim *Alert
+	victimInactive := false
+	for _, a := range m.byID {
+		inactive := a.State != AlertActive
+		if victim == nil || (inactive && !victimInactive) || (inactive == victimInactive && a.LastUpdatedAt.Before(victim.LastUpdatedAt)) {
+			victim = a
+			victimInactive = inactive
+		}
+	}
+	if victim != nil {
+		delete(m.byID, victim.ID)
+		if cur, ok := m.byDedupe[victim.DedupeKey]; ok && cur == victim {
+			delete(m.byDedupe, victim.DedupeKey)
+		}
+	}
 }
 
 func (m *LifecycleManager) dispatch(ctx context.Context, a Alert) {
