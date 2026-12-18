@@ -188,3 +188,88 @@ func TestLocalServerAuthenticatedApprovalAndDismissalFlow(t *testing.T) {
 		t.Fatalf("audit integrity failed: %v", err)
 	}
 }
+
+func TestLocalServerSecurityHeadersAuthAndValidationEdgeCases(t *testing.T) {
+	srv, _, gw, auditLog := setupTestAPI(t, false)
+	h := srv.Handler()
+
+	// Verify security headers on API error responses as well as dashboard HTML.
+	unauth := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauth)
+	for hdr, wantSub := range map[string]string{
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Cache-Control":           "no-store",
+		"Content-Security-Policy": "default-src 'self'",
+	} {
+		if got := unauthRec.Header().Get(hdr); !strings.Contains(got, wantSub) {
+			t.Fatalf("expected header %s containing %q, got %q", hdr, wantSub, got)
+		}
+	}
+
+	// Wrong token and malformed Authorization schemes must fail 401.
+	for _, authHdr := range []string{"", "Basic abc", "Bearer ", "Bearer wrong-token"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil)
+		if authHdr != "" {
+			req.Header.Set("Authorization", authHdr)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for Authorization=%q, got %d", authHdr, rec.Code)
+		}
+	}
+
+	doPost := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Trailing JSON object and oversized (>64KiB) payloads must fail 400.
+	if rec := doPost("/api/v1/approvals/prop-1/decide", `{"status":"approved","approved_by":"op"}{"extra":1}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on trailing JSON, got %d", rec.Code)
+	}
+	oversized := `{"reason":"` + strings.Repeat("a", 70*1024) + `"}`
+	if rec := doPost("/api/v1/alerts/alert-1/dismiss", oversized); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on oversized JSON body, got %d", rec.Code)
+	}
+	if rec := doPost("/api/v1/approvals/prop-1/decide", `{"status":"invalid","approved_by":"op"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid decision status, got %d", rec.Code)
+	}
+	if rec := doPost("/api/v1/history/delete", `{"confirm":false,"actor":"op"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d", rec.Code)
+	}
+
+	// Non-read-only termination proposal returns 403 Forbidden from execute endpoint.
+	termProp := approval.ActionProposal{
+		ProposalID:     "prop-term-api",
+		IncidentID:     "inc-1",
+		ActionKind:     "terminate_process",
+		TargetProcess:  metrics.ProcessIdentity{PID: 515, PPID: 1, Name: "worker", StartTime: time.Now().UTC().Add(-time.Hour), AppKey: "worker"},
+		Summary:        "Terminate process",
+		ExpectedImpact: "Stops service",
+		PossibleRisks:  "Data loss",
+		ReadOnly:       false,
+	}
+	if err := gw.Propose(context.Background(), termProp); err != nil {
+		t.Fatalf("Propose term: %v", err)
+	}
+	if rec := doPost("/api/v1/approvals/prop-term-api/decide", `{"status":"approved","approved_by":"op"}`); rec.Code != http.StatusOK {
+		t.Fatalf("decide term failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doPost("/api/v1/approvals/prop-term-api/execute", `{}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for forbidden destructive execute, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// History delete in mutable mode succeeds and writes EventHistoryDeleted to audit log.
+	if rec := doPost("/api/v1/history/delete", `{"confirm":true,"actor":"sec-admin"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on history delete, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := auditLog.VerifyIntegrity(context.Background()); err != nil {
+		t.Fatalf("audit integrity after history wipe failed: %v", err)
+	}
+}

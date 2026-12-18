@@ -217,3 +217,51 @@ func TestHTTPExplanationClientRejectsRedirectsAndErrors(t *testing.T) {
 		t.Fatalf("expected empty choices to return error")
 	}
 }
+
+func TestHTTPExplanationClientSizeCapsAndOutputBounds(t *testing.T) {
+	// 1. Oversized (>128 KiB) response body must be rejected safely.
+	oversizedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"`+strings.Repeat("x", 140*1024)+`"}}]}`)
+	}))
+	defer oversizedSrv.Close()
+
+	client, err := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{Endpoint: oversizedSrv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPExplanationClient: %v", err)
+	}
+	if _, err := client.Explain(context.Background(), sampleSensitiveRecommendation()); err == nil {
+		t.Fatalf("expected error on response > 128 KiB")
+	}
+
+	// 2. Large valid JSON within 128 KiB caps advisory output at 4096 chars.
+	largeTextSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"`+strings.Repeat("A", 6000)+`"}}]}`)
+	}))
+	defer largeTextSrv.Close()
+
+	capClient, err := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{Endpoint: largeTextSrv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPExplanationClient: %v", err)
+	}
+	out, err := capClient.Explain(context.Background(), sampleSensitiveRecommendation())
+	if err != nil {
+		t.Fatalf("Explain failed: %v", err)
+	}
+	if len([]rune(out)) != 4096 {
+		t.Fatalf("expected output capped at 4096 runes, got %d", len([]rune(out)))
+	}
+
+	// 3. Verify GuardedAIClient never mutates SuggestedActions on the caller's Recommendation.
+	rec := sampleSensitiveRecommendation()
+	origActions := len(rec.SuggestedActions)
+	cfg := config.PrivacyConfig{LocalOnly: false, RedactUsernames: true, CloudAIEnabled: true, CloudAIProvider: "openai"}
+	guarded := privacy.NewGuardedAIClient(privacy.NewPolicy(cfg), privacy.NewStrictRedactor(cfg), capClient)
+	if _, err := guarded.Explain(context.Background(), rec); err != nil {
+		t.Fatalf("Guarded Explain failed: %v", err)
+	}
+	if len(rec.SuggestedActions) != origActions {
+		t.Fatalf("AI explain must never modify SuggestedActions")
+	}
+}

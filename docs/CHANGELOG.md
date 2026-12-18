@@ -1,5 +1,10 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.5] - 2026-12-17
+### Added
+- Expanded security and validation test coverage across `internal/api/server_test.go`, `internal/approval/gateway_test.go`, `internal/privacy/http_client_test.go`, and `internal/config/config_test.go` (security headers, bearer auth rejection, trailing/oversized JSON checks, history-wipe validation, termination/unsupported-action blocking, PID name-mismatch protection, response size & output caps, and unsafe config guards).
+- Added end-to-end threat-model verification suite (`TestThreatModelSecurityAndValidationEndToEnd`) in `tests/integration/security_validation_test.go` validating T1–T8 controls from `docs/THREAT_MODEL.md` and `docs/SECURITY.md`.
+
 ## [1.0.4] - 2026-12-16
 ### Fixed
 - Added `.gitattributes` enforcing `eol=lf` for Go sources and Unix scripts (and `eol=crlf` for `.ps1`) so GitHub Actions `windows-latest` checkouts do not convert `.go` files to CRLF and trip `gofmt -l .` in `scripts/verify.ps1`.

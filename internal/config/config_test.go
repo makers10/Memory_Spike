@@ -83,6 +83,44 @@ func TestConfigValidationRejectsUnsafeStates(t *testing.T) {
 				c.Privacy.CloudAITimeout = 2 * time.Minute
 			},
 		},
+		{
+			name: "process termination enabled in read_only mode",
+			mutate: func(c *Config) {
+				c.Approval.Mode = ModeReadOnly
+				c.Approval.AllowProcessTermination = true
+			},
+		},
+		{
+			name: "zero approval TTL",
+			mutate: func(c *Config) {
+				c.Approval.ApprovalTTL = 0
+			},
+		},
+		{
+			name: "excessive approval TTL",
+			mutate: func(c *Config) {
+				c.Approval.ApprovalTTL = 2 * time.Hour
+			},
+		},
+		{
+			name: "mutable API without auth token requirement",
+			mutate: func(c *Config) {
+				c.API.ReadOnly = false
+				c.API.RequireAuthToken = false
+			},
+		},
+		{
+			name: "unsupported storage driver",
+			mutate: func(c *Config) {
+				c.Storage.Driver = "mysql"
+			},
+		},
+		{
+			name: "excessive self CPU budget",
+			mutate: func(c *Config) {
+				c.Observability.MaxSelfCPUPercent = 75
+			},
+		},
 	}
 
 	for _, tc := range tests {
