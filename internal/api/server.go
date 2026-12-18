@@ -305,10 +305,10 @@ func (s *LocalServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *LocalServer) handleStaticAsset(name, contentType string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		raw, err := dashboard.FS.ReadFile(name)
 		if err != nil {
-			http.NotFound(w, nil)
+			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
@@ -481,11 +481,20 @@ func (s *LocalServer) handleDecideApproval(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"proposal_id": id, "status": req.Status})
 }
 
+type executeRequest struct{}
+
 func (s *LocalServer) handleExecuteApproval(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" || s.deps.Gateway == nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid proposal id")
 		return
+	}
+	if r.Body != nil {
+		var req executeRequest
+		if err := decodeJSONStrict(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	res, err := s.deps.Gateway.ExecuteApproved(r.Context(), id)
 	if err != nil {

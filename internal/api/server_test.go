@@ -350,4 +350,13 @@ func TestLocalServerAuthRateLimitAndSanitizedInternalErrors(t *testing.T) {
 			t.Fatalf("expected embedded asset %s 200 non-empty, got %d", asset, aRec.Code)
 		}
 	}
+
+	// Execute endpoint rejects unknown/malformed JSON payloads (400) while allowing {} or empty body.
+	badExecReq := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/prop-1/execute", bytes.NewBufferString(`{"unexpected":true}`))
+	badExecReq.Header.Set("Authorization", "Bearer "+errSrv.AuthToken())
+	badExecRec := httptest.NewRecorder()
+	errSrv.Handler().ServeHTTP(badExecRec, badExecReq)
+	if badExecRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unexpected JSON on execute, got %d body=%s", badExecRec.Code, badExecRec.Body.String())
+	}
 }
