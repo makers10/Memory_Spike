@@ -10,7 +10,10 @@ import (
 
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/config"
+	"github.com/memory-spike/memguard/internal/detection"
+	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/metrics"
+	"github.com/memory-spike/memguard/internal/recommendation"
 	"github.com/memory-spike/memguard/internal/storage"
 )
 
@@ -186,5 +189,76 @@ func TestBatchWriterGracefulFailureRecoveryAndBound(t *testing.T) {
 	}
 	if latCount.Load() != 2 {
 		t.Fatalf("expected 2 latency observations, got %d", latCount.Load())
+	}
+}
+
+func TestSQLiteStorePrunesIncidentsAndEnforcesMaxSize(t *testing.T) {
+	cfg := config.DefaultConfig().Storage
+	cfg.DatabasePath = filepath.Join(t.TempDir(), "enforce.db")
+	store, err := storage.NewSQLiteStore(cfg)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	if err := store.SaveInvestigation(ctx, investigation.Report{
+		IncidentID: "inc-old",
+		CreatedAt:  t0,
+		Signal: detection.Signal{
+			Process: metrics.ProcessIdentity{PID: 10, Name: "old", AppKey: "old"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveInvestigation: %v", err)
+	}
+	if err := store.SaveRecommendation(ctx, recommendation.Recommendation{
+		ID:         "rec-old",
+		IncidentID: "inc-old",
+		CreatedAt:  t0,
+	}); err != nil {
+		t.Fatalf("SaveRecommendation: %v", err)
+	}
+
+	pruned, err := store.PruneOlderThan(ctx, t0.Add(time.Minute))
+	if err != nil || pruned != 2 {
+		t.Fatalf("expected 2 pruned rows (incident + recommendation), got %d err=%v", pruned, err)
+	}
+	incs, err := store.ListIncidents(ctx, true, 10)
+	if err != nil || len(incs) != 0 {
+		t.Fatalf("expected 0 incidents after prune, got %d err=%v", len(incs), err)
+	}
+
+	// Write enough process snapshots to push DB size above a tiny 1-byte cap cleanly.
+	var batch []metrics.MetricSnapshot
+	for i := 0; i < 60; i++ {
+		ts := t0.Add(time.Duration(i) * time.Second)
+		batch = append(batch, metrics.MetricSnapshot{
+			CollectedAt: ts,
+			System:      metrics.SystemResourceMetrics{Timestamp: ts, Platform: metrics.PlatformLinux},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity:  metrics.ProcessIdentity{PID: int32(500 + i), Name: "bulk", AppKey: "bulk"},
+					Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(64 * 1024 * 1024), PrimaryKind: metrics.MetricRSS},
+					SampledAt: ts,
+				},
+			},
+		})
+	}
+	if err := store.WriteSnapshotBatch(ctx, batch); err != nil {
+		t.Fatalf("WriteSnapshotBatch: %v", err)
+	}
+
+	deleted, err := store.EnforceMaxSize(ctx, 1)
+	if err != nil {
+		t.Fatalf("EnforceMaxSize: %v", err)
+	}
+	if deleted == 0 {
+		t.Fatalf("expected EnforceMaxSize to delete rows when size exceeds budget")
+	}
+	rem, err := store.QueryProcessHistory(ctx, "bulk", t0.Add(-time.Minute), 100)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected bulk rows trimmed under 1-byte test limit, got %d err=%v", len(rem), err)
 	}
 }

@@ -259,6 +259,12 @@ func Run(
 		if _, err := store.PruneOlderThan(jobCtx, cutoff); err != nil {
 			return err
 		}
+		if cfg.Storage.MaxDatabaseSizeMB > 0 {
+			maxBytes := int64(cfg.Storage.MaxDatabaseSizeMB) * 1024 * 1024
+			if _, err := store.EnforceMaxSize(jobCtx, maxBytes); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		return err

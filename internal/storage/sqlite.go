@@ -28,6 +28,7 @@ const globalBucketSentinel = -1
 // SQLiteStore implements Store backed by an embedded pure-Go SQLite database.
 type SQLiteStore struct {
 	db     *sql.DB
+	readDB *sql.DB
 	dbPath string
 }
 
@@ -56,7 +57,7 @@ func NewSQLiteStore(cfg config.StorageConfig) (*SQLiteStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &SQLiteStore{db: db, dbPath: cfg.DatabasePath}
+	store := &SQLiteStore{db: db, readDB: db, dbPath: cfg.DatabasePath}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -70,6 +71,15 @@ func NewSQLiteStore(cfg config.StorageConfig) (*SQLiteStore, error) {
 	}
 	if !isMemory {
 		_ = os.Chmod(cfg.DatabasePath, 0o600)
+		if rdb, rErr := sql.Open("sqlite", cfg.DatabasePath); rErr == nil {
+			rdb.SetMaxOpenConns(1)
+			rdb.SetMaxIdleConns(1)
+			if _, pErr := rdb.ExecContext(ctx, "PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;"); pErr == nil {
+				store.readDB = rdb
+			} else {
+				_ = rdb.Close()
+			}
+		}
 	}
 	return store, nil
 }
@@ -244,7 +254,7 @@ func (s *SQLiteStore) QueryProcessHistory(ctx context.Context, appKey string, si
 	if limit <= 0 {
 		limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT sampled_at_ns, pid, ppid, name, start_time_ns, app_key, primary_kind,
 		       rss_bytes, vms_bytes, working_set_bytes, private_bytes, shared_bytes, swap_bytes,
 		       cpu_percent, is_self
@@ -302,7 +312,7 @@ func (s *SQLiteStore) QuerySystemHistory(ctx context.Context, since time.Time, l
 	if limit <= 0 {
 		limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT collected_at_ns, platform, total_ram_bytes, used_ram_bytes, available_ram_bytes,
 		       cached_bytes, swap_total_bytes, swap_used_bytes, swap_free_bytes,
 		       memory_pressure_pct, cpu_usage_pct, disk_total_bytes, disk_used_bytes, disk_usage_pct
@@ -402,7 +412,7 @@ func (s *SQLiteStore) GetBaseline(ctx context.Context, appKey string, kind metri
 	var b baseline.Baseline
 	var kindStr, confStr string
 	var obsNs, med, p75, p90, p95, p99, updatedNs int64
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readDB.QueryRowContext(ctx, `
 		SELECT app_key, metric_kind, sample_count, observation_duration_ns,
 		       median_bytes, p75_bytes, p90_bytes, p95_bytes, p99_bytes,
 		       mean_bytes, std_dev_bytes, confidence_score, confidence, updated_at_ns
@@ -496,7 +506,7 @@ func (s *SQLiteStore) ListIncidents(ctx context.Context, includeDismissed bool, 
 	}
 	query += ` ORDER BY created_at_ns DESC LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, query, limit)
+	rows, err := s.readDB.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list incidents: %w", err)
 	}
@@ -538,6 +548,14 @@ func (s *SQLiteStore) PruneOlderThan(ctx context.Context, cutoff time.Time) (int
 	if err != nil {
 		return 0, fmt.Errorf("prune system_metrics: %w", err)
 	}
+	res3, err := tx.ExecContext(ctx, `DELETE FROM recommendations WHERE created_at_ns < ?`, cutoffNs)
+	if err != nil {
+		return 0, fmt.Errorf("prune recommendations: %w", err)
+	}
+	res4, err := tx.ExecContext(ctx, `DELETE FROM incidents WHERE created_at_ns < ?`, cutoffNs)
+	if err != nil {
+		return 0, fmt.Errorf("prune incidents: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit prune tx: %w", err)
 	}
@@ -545,7 +563,47 @@ func (s *SQLiteStore) PruneOlderThan(ctx context.Context, cutoff time.Time) (int
 
 	n1, _ := res1.RowsAffected()
 	n2, _ := res2.RowsAffected()
-	return n1 + n2, nil
+	n3, _ := res3.RowsAffected()
+	n4, _ := res4.RowsAffected()
+	return n1 + n2 + n3 + n4, nil
+}
+
+// EnforceMaxSize trims oldest metric and incident batches when database size exceeds maxBytes.
+func (s *SQLiteStore) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64, error) {
+	if maxBytes <= 0 {
+		return 0, nil
+	}
+	var totalDeleted int64
+	for pass := 0; pass < 10; pass++ {
+		sz, err := s.DatabaseSizeBytes(ctx)
+		if err != nil {
+			return totalDeleted, err
+		}
+		if sz <= maxBytes {
+			break
+		}
+		var passDeleted int64
+		for _, stmt := range []string{
+			`DELETE FROM process_metrics WHERE rowid IN (SELECT rowid FROM process_metrics ORDER BY sampled_at_ns ASC LIMIT 500)`,
+			`DELETE FROM system_metrics WHERE rowid IN (SELECT rowid FROM system_metrics ORDER BY collected_at_ns ASC LIMIT 200)`,
+			`DELETE FROM recommendations WHERE rowid IN (SELECT rowid FROM recommendations ORDER BY created_at_ns ASC LIMIT 100)`,
+			`DELETE FROM incidents WHERE rowid IN (SELECT rowid FROM incidents ORDER BY created_at_ns ASC LIMIT 100)`,
+		} {
+			res, err := s.db.ExecContext(ctx, stmt)
+			if err != nil {
+				return totalDeleted, fmt.Errorf("enforce max size prune: %w", err)
+			}
+			n, _ := res.RowsAffected()
+			passDeleted += n
+		}
+		totalDeleted += passDeleted
+		if passDeleted == 0 {
+			break
+		}
+		_, _ = s.db.ExecContext(ctx, `VACUUM;`)
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	}
+	return totalDeleted, nil
 }
 
 // DeleteAllHistory removes all stored metric history, baselines, and incident records.
@@ -586,10 +644,18 @@ func (s *SQLiteStore) DatabaseSizeBytes(ctx context.Context) (int64, error) {
 
 // Close closes the underlying SQLite connection cleanly.
 func (s *SQLiteStore) Close() error {
-	if s.db == nil {
-		return nil
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			firstErr = err
+		}
 	}
-	return s.db.Close()
+	if s.db != nil {
+		if err := s.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func nullUint64(p *uint64) sql.NullInt64 {
