@@ -180,3 +180,120 @@ func TestRunLiveLoopbackAPIAndPredictionOutcomeHealth(t *testing.T) {
 		t.Fatalf("expected live /api/v1/health with prediction_error_stats, got %q", healthyBody)
 	}
 }
+
+func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "wipe-live.db")
+	cfg := config.DefaultConfig()
+	cfg.Agent.SamplingInterval = time.Second
+	cfg.Storage.DatabasePath = dbPath
+	cfg.Storage.FlushInterval = 30 * time.Second
+	cfg.Approval.AuditLogPath = filepath.Join(dir, "wipe-audit.jsonl")
+	cfg.API.ListenAddress = addr
+	cfg.API.ReadOnly = false
+	cfg.API.AuthToken = "test-wipe-token"
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal cfg: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "cfg.json")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+
+	now := time.Now().UTC()
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		{
+			System: metrics.SystemResourceMetrics{
+				Timestamp: now,
+				Platform:  metrics.PlatformLinux,
+				Memory:    metrics.SystemMemoryMetrics{TotalRAMBytes: 8 * 1024 * 1024 * 1024, UsedRAMBytes: 2 * 1024 * 1024 * 1024},
+			},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity:  metrics.ProcessIdentity{PID: 555, PPID: 1, Name: "cache", StartTime: now.Add(-time.Minute), AppKey: "cache"},
+					Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(128 * 1024 * 1024), PrimaryKind: metrics.MetricRSS},
+					SampledAt: now,
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out, errBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Run(ctx, []string{"-config", cfgPath}, mc, nil, &out, &errBuf, "memguard")
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(4 * time.Second)
+	observed := false
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/snapshot", nil)
+		req.Header.Set("Authorization", "Bearer test-wipe-token")
+		resp, reqErr := client.Do(req)
+		if reqErr == nil {
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.Contains(buf.String(), `"cache"`) {
+				observed = true
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !observed {
+		cancel()
+		<-done
+		t.Fatalf("timed out waiting for initial snapshot observation")
+	}
+
+	delReq, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/v1/history/delete", strings.NewReader(`{"confirm":true,"actor":"sec-admin"}`))
+	delReq.Header.Set("Authorization", "Bearer test-wipe-token")
+	delReq.Header.Set("Content-Type", "application/json")
+	delResp, err := client.Do(delReq)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("POST /api/v1/history/delete failed: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		cancel()
+		<-done
+		t.Fatalf("expected 200 on history delete, got %d", delResp.StatusCode)
+	}
+
+	// Cancel immediately after delete so shutdown runs batcher.Close + learner.Flush;
+	// wiped in-memory baselines and buffered snapshots must NOT resurrect in SQLite.
+	cancel()
+	if runErr := <-done; runErr != nil {
+		t.Fatalf("app.Run exited with error: %v", runErr)
+	}
+
+	st, err := storage.NewSQLiteStore(cfg.Storage)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := st.GetBaseline(context.Background(), "cache", metrics.MetricRSS, nil); err == nil {
+		t.Fatalf("expected wiped baseline to remain absent after shutdown Flush")
+	}
+	hist, err := st.QueryProcessHistory(context.Background(), "cache", now.Add(-time.Hour), 10)
+	if err != nil || len(hist) != 0 {
+		t.Fatalf("expected 0 process rows after history wipe + shutdown flush, got %d err=%v", len(hist), err)
+	}
+}

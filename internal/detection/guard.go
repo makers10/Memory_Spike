@@ -123,6 +123,16 @@ func (g *FalsePositiveGuard) ResetProcess(identity metrics.ProcessIdentity) {
 	g.inner.ResetProcess(identity)
 }
 
+// Reset clears all guard tracking state and resets inner detector state if supported.
+func (g *FalsePositiveGuard) Reset() {
+	g.mu.Lock()
+	g.tracks = make(map[int32]*guardTrack)
+	g.mu.Unlock()
+	if resetter, ok := g.inner.(interface{ Reset() }); ok {
+		resetter.Reset()
+	}
+}
+
 // Stats returns a copy of suppression and demotion counters.
 func (g *FalsePositiveGuard) Stats() SuppressionStats {
 	g.mu.Lock()

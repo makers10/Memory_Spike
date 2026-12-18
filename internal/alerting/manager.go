@@ -188,6 +188,15 @@ func (m *LifecycleManager) ListActive(ctx context.Context) ([]Alert, error) {
 	return out, nil
 }
 
+// Reset clears all in-memory alerts and deduplication state.
+func (m *LifecycleManager) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.byDedupe = make(map[string]*Alert)
+	m.byID = make(map[string]*Alert)
+	m.seq = 0
+}
+
 func (m *LifecycleManager) dispatch(ctx context.Context, a Alert) {
 	for _, n := range m.opts.Notifiers {
 		if n == nil {

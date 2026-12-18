@@ -112,6 +112,13 @@ func (w *BatchWriter) Close(ctx context.Context) error {
 	return w.Flush(ctx)
 }
 
+// Reset discards all buffered snapshots not yet flushed to SQLite.
+func (w *BatchWriter) Reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = make([]metrics.MetricSnapshot, 0, w.opts.BatchSize)
+}
+
 func (w *BatchWriter) requeueOnError(failed []metrics.MetricSnapshot) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

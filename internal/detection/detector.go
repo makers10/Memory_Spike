@@ -140,6 +140,13 @@ func (d *StatisticalDetector) ResetProcess(identity metrics.ProcessIdentity) {
 	}
 }
 
+// Reset clears all tracked process windows and active alert state.
+func (d *StatisticalDetector) Reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.trackers = make(map[int32]*processState)
+}
+
 func (d *StatisticalDetector) getOrResetTrackerLocked(proc metrics.ProcessMetrics, now time.Time) *processState {
 	st, exists := d.trackers[proc.Identity.PID]
 	if !exists || !st.identity.Matches(proc.Identity) || st.metricKind != proc.Memory.PrimaryKind {

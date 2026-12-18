@@ -187,6 +187,13 @@ func (l *StatisticalLearner) Flush(ctx context.Context) error {
 	return nil
 }
 
+// Reset clears all in-memory baseline windows so a history wipe cannot be resurrected on Flush.
+func (l *StatisticalLearner) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.windows = make(map[bucketKey]*sampleWindow)
+}
+
 func (l *StatisticalLearner) recordLocked(k bucketKey, val uint64, ts time.Time, seeded *Baseline) {
 	w, exists := l.windows[k]
 	if !exists {

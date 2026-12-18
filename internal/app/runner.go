@@ -130,12 +130,28 @@ func Run(
 		Logger: logger,
 	})
 
+	var stateMu sync.Mutex
 	var snapMu sync.RWMutex
 	var latestSnap metrics.MetricSnapshot
 	var hasSnap bool
 
 	privacyPolicy := privacy.NewPolicy(cfg.Privacy)
 	predictor := prediction.NewTrendPredictor(prediction.DefaultConfig())
+	retentionMgr := &historyRetentionResetter{
+		store: store,
+		mu:    &stateMu,
+		onReset: func() {
+			batcher.Reset()
+			learner.Reset()
+			detector.Reset()
+			predictor.Reset()
+			alertMgr.Reset()
+			snapMu.Lock()
+			latestSnap = metrics.MetricSnapshot{}
+			hasSnap = false
+			snapMu.Unlock()
+		},
+	}
 	if !privacyPolicy.IsLocalOnly() {
 		logger.Warn("privacy local_only is disabled; external features remain advisory only")
 	}
@@ -160,6 +176,9 @@ func Run(
 		if err != nil {
 			return err
 		}
+		stateMu.Lock()
+		defer stateMu.Unlock()
+
 		snapMu.Lock()
 		latestSnap = snap
 		hasSnap = true
@@ -222,6 +241,8 @@ func Run(
 		return err
 	}
 	if err := sched.Register("storage_flush_and_prune", cfg.Storage.FlushInterval, func(jobCtx context.Context) error {
+		stateMu.Lock()
+		defer stateMu.Unlock()
 		if err := batcher.Flush(jobCtx); err != nil {
 			return err
 		}
@@ -269,7 +290,7 @@ func Run(
 			PredictionStatsProvider: predictor.Stats,
 			AlertManager:            alertMgr,
 			IncidentStore:           store,
-			Retention:               store,
+			Retention:               retentionMgr,
 			Gateway:                 gateway,
 			AuditLogger:             auditLog,
 			Logger:                  logger,
@@ -313,12 +334,14 @@ func Run(
 	if err := sched.Stop(stopCtx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
+	stateMu.Lock()
 	if err := batcher.Close(stopCtx); err != nil {
 		logger.Warn("shutdown batch flush warning", "error", err)
 	}
 	if err := learner.Flush(stopCtx); err != nil {
 		logger.Warn("shutdown baseline flush warning", "error", err)
 	}
+	stateMu.Unlock()
 	logger.Info("monitoring stopped cleanly", "service", serviceName)
 	return nil
 }
@@ -490,3 +513,31 @@ func checkSelfBudget(logger *slog.Logger, obs config.ObservabilityConfig, sm met
 
 // DefaultShutdownWait bounds test and runtime waits.
 const DefaultShutdownWait = 5 * time.Second
+
+type historyRetentionResetter struct {
+	store   storage.RetentionManager
+	mu      *sync.Mutex
+	onReset func()
+}
+
+func (r *historyRetentionResetter) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.store.PruneOlderThan(ctx, cutoff)
+}
+
+func (r *historyRetentionResetter) DatabaseSizeBytes(ctx context.Context) (int64, error) {
+	return r.store.DatabaseSizeBytes(ctx)
+}
+
+func (r *historyRetentionResetter) DeleteAllHistory(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.store.DeleteAllHistory(ctx); err != nil {
+		return err
+	}
+	if r.onReset != nil {
+		r.onReset()
+	}
+	return nil
+}

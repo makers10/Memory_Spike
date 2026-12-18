@@ -1,5 +1,12 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.6] - 2026-12-18
+### Fixed
+- Resolved BUG-001 where `POST /api/v1/history/delete` cleared SQLite tables without purging in-memory state, allowing `learner.Flush` / `batcher.Flush` to resurrect wiped baselines and snapshots.
+- Added `Reset()` methods on `storage.BatchWriter`, `baseline.StatisticalLearner`, `detection.StatisticalDetector`, `detection.FalsePositiveGuard`, `prediction.TrendPredictor`, and `alerting.LifecycleManager`.
+- Added synchronized `historyRetentionResetter` and `stateMu` in `internal/app/runner.go` so `DeleteAllHistory` atomically clears SQLite and all in-memory caches/buffers.
+- Added regression tests in `internal/baseline/learner_test.go` and `internal/app/runner_test.go`.
+
 ## [1.0.5] - 2026-12-17
 ### Added
 - Expanded security and validation test coverage across `internal/api/server_test.go`, `internal/approval/gateway_test.go`, `internal/privacy/http_client_test.go`, and `internal/config/config_test.go` (security headers, bearer auth rejection, trailing/oversized JSON checks, history-wipe validation, termination/unsupported-action blocking, PID name-mismatch protection, response size & output caps, and unsafe config guards).

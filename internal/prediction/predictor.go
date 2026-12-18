@@ -171,6 +171,16 @@ func (p *TrendPredictor) ObserveSnapshot(ctx context.Context, snap metrics.Metri
 	return nil
 }
 
+// Reset clears all in-memory forecast series, pending evaluations, and error history.
+func (p *TrendPredictor) Reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.procs = make(map[int32]*procSeries)
+	p.sysHistory = nil
+	p.pending = nil
+	p.errors = nil
+}
+
 // PredictProcess projects short-term memory usage for identity over horizon.
 func (p *TrendPredictor) PredictProcess(
 	ctx context.Context,

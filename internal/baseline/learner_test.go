@@ -140,3 +140,38 @@ func TestStatisticalLearnerPercentilesTimeBucketsAndSQLitePersistence(t *testing
 		t.Fatalf("expected high-confidence hour=10 bucketed baseline, got %+v", hour10B)
 	}
 }
+
+func TestStatisticalLearnerResetClearsInMemoryBaselines(t *testing.T) {
+	ctx := context.Background()
+	stCfg := config.DefaultConfig().Storage
+	stCfg.DatabasePath = filepath.Join(t.TempDir(), "reset.db")
+	store, err := storage.NewSQLiteStore(stCfg)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	bcfg := config.DefaultConfig().Baseline
+	learner := baseline.NewStatisticalLearner(bcfg, store)
+
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	if err := learner.Observe(ctx, metrics.ProcessMetrics{
+		Identity:  metrics.ProcessIdentity{PID: 77, Name: "worker", StartTime: t0, AppKey: "worker"},
+		Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(90 * mib), PrimaryKind: metrics.MetricRSS},
+		SampledAt: t0,
+	}); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+
+	if err := store.DeleteAllHistory(ctx); err != nil {
+		t.Fatalf("DeleteAllHistory: %v", err)
+	}
+	learner.Reset()
+	if err := learner.Flush(ctx); err != nil {
+		t.Fatalf("Flush after Reset: %v", err)
+	}
+
+	if _, err := store.GetBaseline(ctx, "worker", metrics.MetricRSS, nil); err == nil {
+		t.Fatalf("expected no persisted baseline after Reset + Flush, but GetBaseline succeeded")
+	}
+}
