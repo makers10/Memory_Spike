@@ -72,3 +72,20 @@ func TestStrictRedactorScrubsPathsAndTokensBeforeOptInAI(t *testing.T) {
 		t.Fatalf("expected bearer token redacted, got %q", spy.last.SupportingEvidence[0])
 	}
 }
+
+func TestStrictRedactorScrubsQuotedSecretsURLCredentialsAndSpacedPaths(t *testing.T) {
+	cfg := config.DefaultConfig().Privacy
+	cfg.RedactUsernames = true
+	red := privacy.NewStrictRedactor(cfg)
+
+	raw := `App C:\Users\John Doe\bin\app.exe called https://admin:s3cr3tPass@db.internal/v1 with password="my secret pass" api_key: 'sk-live-999' client_secret=cs_12345`
+	got := red.RedactText(raw)
+	for _, leaked := range []string{"John", "Doe", "admin", "s3cr3tPass", "my secret pass", "sk-live-999", "cs_12345"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("expected %q to be redacted, got %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, `C:\Users\<REDACTED>\bin\app.exe`) {
+		t.Fatalf("expected spaced Windows path redacted cleanly, got %q", got)
+	}
+}

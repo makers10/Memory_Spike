@@ -16,10 +16,14 @@ var (
 )
 
 var (
-	winUserPathRe   = regexp.MustCompile(`(?i)([A-Za-z]:\\Users\\)([^\\\s"']+)`)
-	posixUserPathRe = regexp.MustCompile(`(/(?:home|Users)/)([^/\s"']+)`)
-	bearerTokenRe   = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._\-]+`)
-	secretParamRe   = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|apikey)\s*([=:])\s*([^\s"',;]+)`)
+	winUserPathWithDirRe = regexp.MustCompile(`(?i)([A-Za-z]:\\Users\\)([^\\/:*?"<>|\r\n\s]+(?: [^\s\\/:*?"<>|\r\n]+){0,2})\\`)
+	winUserPathRe        = regexp.MustCompile(`(?i)([A-Za-z]:\\Users\\)([^\\\s"']+)`)
+	posixUserPathDirRe   = regexp.MustCompile(`(/(?:home|Users)/)([^/\s"']+(?: [^\s/"']+){0,2})/`)
+	posixUserPathRe      = regexp.MustCompile(`(/(?:home|Users)/)([^/\s"']+)`)
+	urlCredRe            = regexp.MustCompile(`(?i)(https?://)([^:@/\s"']+):([^@/\s"']+)@`)
+	bearerTokenRe        = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+`)
+	secretQuotedRe       = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|client_secret|access_token|refresh_token|private_key|aws_secret_access_key)\s*([=:])\s*(?:"[^"]*"|'[^']*')`)
+	secretParamRe        = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|client_secret|access_token|refresh_token|private_key|aws_secret_access_key)\s*([=:])\s*([^\s"',;]+)`)
 )
 
 // Policy enforces local-only privacy boundaries over network and AI integrations.
@@ -63,18 +67,22 @@ func (r *StrictRedactor) RedactPath(path string) string {
 	if path == "" || !r.redactUsernames {
 		return path
 	}
-	out := winUserPathRe.ReplaceAllString(path, `${1}<REDACTED>`)
+	out := winUserPathWithDirRe.ReplaceAllString(path, `${1}<REDACTED>\`)
+	out = winUserPathRe.ReplaceAllString(out, `${1}<REDACTED>`)
+	out = posixUserPathDirRe.ReplaceAllString(out, `${1}<REDACTED>/`)
 	out = posixUserPathRe.ReplaceAllString(out, `${1}<REDACTED>`)
 	return out
 }
 
-// RedactText strips embedded user paths, bearer tokens, and secret key-value patterns.
+// RedactText strips embedded user paths, URL credentials, bearer tokens, and secret key-value patterns.
 func (r *StrictRedactor) RedactText(input string) string {
 	if input == "" {
 		return ""
 	}
 	out := r.RedactPath(input)
+	out = urlCredRe.ReplaceAllString(out, `${1}<REDACTED>:<REDACTED>@`)
 	out = bearerTokenRe.ReplaceAllString(out, `${1}<REDACTED>`)
+	out = secretQuotedRe.ReplaceAllString(out, `${1}${2}"<REDACTED>"`)
 	out = secretParamRe.ReplaceAllString(out, `${1}${2}<REDACTED>`)
 	return out
 }
