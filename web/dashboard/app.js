@@ -1,9 +1,11 @@
 const tokEl = document.getElementById('token');
 const refreshBtn = document.getElementById('refreshBtn');
+const autoRefreshEl = document.getElementById('autoRefresh');
 const deleteHistoryBtn = document.getElementById('deleteHistoryBtn');
 const statusBanner = document.getElementById('statusBanner');
 
 let isReadOnlyAPI = true;
+let autoTimer = null;
 
 async function api(path, opts = {}) {
   const token = tokEl.value.trim();
@@ -170,6 +172,11 @@ async function refreshAll(preserveBanner = false) {
       ? '<span class="muted">No audit entries recorded yet.</span>'
       : auditList.map(e => `<div class="item"><code>${esc(e.timestamp)}</code> <strong>${esc(e.type)}</strong> (${esc(e.actor)}): ${esc(e.summary)}</div>`).join('');
   } catch (err) {
+    if (autoTimer && (err.message.startsWith('401') || err.message.startsWith('429'))) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+      autoRefreshEl.checked = false;
+    }
     setBanner('API error: ' + err.message, true);
     document.getElementById('alertsBox').textContent = '--';
     document.getElementById('approvalsBox').textContent = '--';
@@ -179,6 +186,17 @@ async function refreshAll(preserveBanner = false) {
     refreshBtn.textContent = 'Refresh';
   }
 }
+
+autoRefreshEl.addEventListener('change', () => {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+  }
+  if (autoRefreshEl.checked) {
+    refreshAll(false);
+    autoTimer = setInterval(() => refreshAll(false), 10000);
+  }
+});
 
 refreshBtn.addEventListener('click', () => refreshAll(false));
 deleteHistoryBtn.addEventListener('click', () => {

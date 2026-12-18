@@ -339,8 +339,8 @@ func TestLocalServerAuthRateLimitAndSanitizedInternalErrors(t *testing.T) {
 		t.Fatalf("expected Referrer-Policy no-referrer, got %q", dashRec.Header().Get("Referrer-Policy"))
 	}
 	body := dashRec.Body.String()
-	if !strings.Contains(body, `<label for="token">`) || !strings.Contains(body, `<main>`) || !strings.Contains(body, `aria-live="polite"`) {
-		t.Fatalf("expected accessible label, main landmark, and aria-live in dashboard HTML")
+	if !strings.Contains(body, `<label for="token">`) || !strings.Contains(body, `<main>`) || !strings.Contains(body, `aria-live="polite"`) || !strings.Contains(body, `id="autoRefresh"`) {
+		t.Fatalf("expected accessible label, main landmark, aria-live, and autoRefresh toggle in dashboard HTML")
 	}
 	for _, asset := range []string{"/styles.css", "/app.js"} {
 		aReq := httptest.NewRequest(http.MethodGet, asset, nil)
