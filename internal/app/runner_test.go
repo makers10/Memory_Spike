@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -295,5 +297,92 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 	hist, err := st.QueryProcessHistory(context.Background(), "cache", now.Add(-time.Hour), 10)
 	if err != nil || len(hist) != 0 {
 		t.Fatalf("expected 0 process rows after history wipe + shutdown flush, got %d err=%v", len(hist), err)
+	}
+}
+
+func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
+	var aiCalls atomic.Int32
+	aiDone := make(chan struct{})
+	slowAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aiCalls.Add(1)
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Slow advisory response"}}]}`))
+		select {
+		case <-aiDone:
+		default:
+			close(aiDone)
+		}
+	}))
+	defer slowAI.Close()
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Agent.SamplingInterval = time.Second
+	cfg.Storage.DatabasePath = filepath.Join(dir, "slow-ai.db")
+	cfg.Approval.AuditLogPath = filepath.Join(dir, "slow-ai-audit.jsonl")
+	cfg.API.Enabled = false
+	cfg.Detection.MovingAverageWindow = 2
+	cfg.Detection.ConsecutiveSamplesRequired = 2
+	cfg.Privacy.LocalOnly = false
+	cfg.Privacy.CloudAIEnabled = true
+	cfg.Privacy.CloudAIProvider = "openai"
+	cfg.Privacy.CloudAIEndpoint = slowAI.URL + "/v1/chat/completions"
+	cfg.Privacy.CloudAITimeout = 5 * time.Second
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal cfg: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "cfg.json")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+
+	t0 := time.Now().UTC().Add(-10 * time.Minute)
+	mib := uint64(1024 * 1024)
+	mkStep := func(memMiB uint64, offset time.Duration) mocks.Step {
+		ts := t0.Add(offset)
+		return mocks.Step{
+			System: metrics.SystemResourceMetrics{
+				Timestamp: ts,
+				Platform:  metrics.PlatformLinux,
+				Memory:    metrics.SystemMemoryMetrics{TotalRAMBytes: 4096 * mib, UsedRAMBytes: 2048 * mib, MemoryPressurePercent: 50},
+			},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity:  metrics.ProcessIdentity{PID: 808, PPID: 1, Name: "spiker", StartTime: t0.Add(-5 * time.Minute), AppKey: "spiker"},
+					Memory:    metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(memMiB * mib), PrimaryKind: metrics.MetricRSS},
+					SampledAt: ts,
+				},
+			},
+		}
+	}
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		mkStep(100, 0),
+		mkStep(100, 10*time.Second),
+		mkStep(400, 20*time.Second),
+		mkStep(450, 30*time.Second),
+		mkStep(460, 40*time.Second),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5200*time.Millisecond)
+	defer cancel()
+
+	var out, errBuf bytes.Buffer
+	if err := app.Run(ctx, []string{"-config", cfgPath}, mc, nil, &out, &errBuf, "memguard"); err != nil {
+		t.Fatalf("app.Run exited with error: %v", err)
+	}
+
+	snapshotCount := strings.Count(out.String(), `"snapshot collected"`)
+	if snapshotCount < 5 {
+		t.Fatalf("expected >= 5 snapshots despite 2.5s slow AI server, got %d (out=%s)", snapshotCount, out.String())
+	}
+	if aiCalls.Load() < 1 {
+		t.Fatalf("expected slow AI endpoint to be invoked asynchronously at least once")
 	}
 }

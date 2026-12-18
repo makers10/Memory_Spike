@@ -155,7 +155,7 @@ func Run(
 	if !privacyPolicy.IsLocalOnly() {
 		logger.Warn("privacy local_only is disabled; external features remain advisory only")
 	}
-	var aiClient privacy.AIExplanationClient
+	var aiDispatcher *aiAdvisoryDispatcher
 	if cfg.Privacy.CloudAIEnabled && cfg.Privacy.CloudAIEndpoint != "" {
 		httpClient, aiErr := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{
 			Endpoint:  cfg.Privacy.CloudAIEndpoint,
@@ -166,7 +166,8 @@ func Run(
 		if aiErr != nil {
 			logger.Warn("cloud AI explanation client disabled due to configuration error", "error", aiErr)
 		} else {
-			aiClient = privacy.NewGuardedAIClient(privacyPolicy, privacy.NewStrictRedactor(cfg.Privacy), httpClient)
+			aiClient := privacy.NewGuardedAIClient(privacyPolicy, privacy.NewStrictRedactor(cfg.Privacy), httpClient)
+			aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
 			logger.Info("cloud AI advisory client configured", "provider", cfg.Privacy.CloudAIProvider)
 		}
 	}
@@ -212,7 +213,7 @@ func Run(
 		} else if len(sigs) > 0 {
 			logDetectionSignals(logger, serviceName, sigs)
 			_ = batcher.Flush(runCtx)
-			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL, aiClient)
+			investigateRecommendAndAlert(runCtx, logger, serviceName, sigs, snap, store, investigator, leakAnalyzer, predictor, recommender, alertMgr, gateway, cfg.Approval.ApprovalTTL, aiDispatcher)
 		}
 		logSnapshot(logger, cfg, serviceName, snap)
 		return nil
@@ -229,6 +230,9 @@ func Run(
 		}
 		if err := learner.Flush(flushCtx); err != nil {
 			logger.Warn("final baseline flush warning", "error", err)
+		}
+		if aiDispatcher != nil {
+			aiDispatcher.Close()
 		}
 		return nil
 	}
@@ -332,7 +336,13 @@ func Run(
 		apiWG.Wait()
 	}
 	if err := sched.Stop(stopCtx); err != nil {
+		if aiDispatcher != nil {
+			aiDispatcher.Close()
+		}
 		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	if aiDispatcher != nil {
+		aiDispatcher.Close()
 	}
 	stateMu.Lock()
 	if err := batcher.Close(stopCtx); err != nil {
@@ -360,7 +370,7 @@ func investigateRecommendAndAlert(
 	alertMgr alerting.Manager,
 	gateway approval.Gateway,
 	approvalTTL time.Duration,
-	aiClient privacy.AIExplanationClient,
+	aiDispatcher *aiAdvisoryDispatcher,
 ) {
 	for _, sig := range sigs {
 		if sig.Recovered {
@@ -439,18 +449,8 @@ func investigateRecommendAndAlert(
 			"what_happened", rec.WhatHappened,
 			"suggested_actions", len(rec.SuggestedActions),
 		)
-		if notify && aiClient != nil {
-			advisory, aiErr := aiClient.Explain(ctx, rec)
-			if aiErr != nil {
-				logger.Warn("cloud AI advisory warning", "incident_id", rep.IncidentID, "error", aiErr)
-			} else {
-				logger.Info("ai_advisory_explanation",
-					"service", serviceName,
-					"incident_id", rep.IncidentID,
-					"recommendation_id", rec.ID,
-					"advisory", advisory,
-				)
-			}
+		if notify && aiDispatcher != nil {
+			aiDispatcher.Enqueue(rep.IncidentID, rec)
 		}
 	}
 }
@@ -540,4 +540,66 @@ func (r *historyRetentionResetter) DeleteAllHistory(ctx context.Context) error {
 		r.onReset()
 	}
 	return nil
+}
+
+type aiAdvisoryJob struct {
+	incidentID string
+	rec        recommendation.Recommendation
+}
+
+type aiAdvisoryDispatcher struct {
+	ctx       context.Context
+	client    privacy.AIExplanationClient
+	logger    *slog.Logger
+	svc       string
+	queue     chan aiAdvisoryJob
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func newAIAdvisoryDispatcher(ctx context.Context, client privacy.AIExplanationClient, logger *slog.Logger, svc string) *aiAdvisoryDispatcher {
+	d := &aiAdvisoryDispatcher{
+		ctx:    ctx,
+		client: client,
+		logger: logger,
+		svc:    svc,
+		queue:  make(chan aiAdvisoryJob, 16),
+	}
+	d.wg.Add(1)
+	go d.run()
+	return d
+}
+
+func (d *aiAdvisoryDispatcher) run() {
+	defer d.wg.Done()
+	for job := range d.queue {
+		advisory, err := d.client.Explain(d.ctx, job.rec)
+		if err != nil {
+			if d.ctx.Err() == nil {
+				d.logger.Warn("cloud AI advisory warning", "incident_id", job.incidentID, "error", err)
+			}
+			continue
+		}
+		d.logger.Info("ai_advisory_explanation",
+			"service", d.svc,
+			"incident_id", job.incidentID,
+			"recommendation_id", job.rec.ID,
+			"advisory", advisory,
+		)
+	}
+}
+
+func (d *aiAdvisoryDispatcher) Enqueue(incidentID string, rec recommendation.Recommendation) {
+	select {
+	case d.queue <- aiAdvisoryJob{incidentID: incidentID, rec: rec}:
+	default:
+		d.logger.Warn("cloud AI advisory queue full; dropping advisory request", "incident_id", incidentID)
+	}
+}
+
+func (d *aiAdvisoryDispatcher) Close() {
+	d.closeOnce.Do(func() {
+		close(d.queue)
+	})
+	d.wg.Wait()
 }
