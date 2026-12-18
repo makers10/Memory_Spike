@@ -386,3 +386,74 @@ func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 		t.Fatalf("expected slow AI endpoint to be invoked asynchronously at least once")
 	}
 }
+
+func TestRunEphemeralAPITokenFileWrittenAndCleanedUp(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Agent.SamplingInterval = time.Second
+	cfg.Storage.DatabasePath = filepath.Join(dir, "ephemeral.db")
+	cfg.Approval.AuditLogPath = filepath.Join(dir, "ephemeral-audit.jsonl")
+	cfg.API.ListenAddress = addr
+	cfg.API.RequireAuthToken = true
+	cfg.API.AuthToken = ""
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal cfg: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "cfg.json")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		{System: metrics.SystemResourceMetrics{Platform: metrics.PlatformLinux, Memory: metrics.SystemMemoryMetrics{TotalRAMBytes: 4 * 1024 * 1024 * 1024}}},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out, errBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Run(ctx, []string{"-config", cfgPath}, mc, nil, &out, &errBuf, "memguard")
+	}()
+
+	tokenPath := filepath.Join(dir, "api.token")
+	client := &http.Client{Timeout: time.Second}
+	var statusOK bool
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		tokRaw, readErr := os.ReadFile(tokenPath)
+		if readErr == nil && strings.TrimSpace(string(tokRaw)) != "" {
+			req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/health", nil)
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tokRaw)))
+			if resp, reqErr := client.Do(req); reqErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					statusOK = true
+					break
+				}
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	cancel()
+	if runErr := <-done; runErr != nil {
+		t.Fatalf("app.Run exited with error: %v", runErr)
+	}
+	if !statusOK {
+		t.Fatalf("failed to authenticate using ephemeral api.token file (stderr=%q)", errBuf.String())
+	}
+	if _, statErr := os.Stat(tokenPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected ephemeral api.token file removed on clean shutdown, statErr=%v", statErr)
+	}
+}

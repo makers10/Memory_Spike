@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -287,7 +289,9 @@ func Run(
 				return latestSnap, hasSnap
 			},
 			HealthProvider: func() (collector.HealthStatus, metrics.SelfMetrics) {
-				sm, _ := selfCol.CollectSelf(context.Background())
+				hCtx, hCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer hCancel()
+				sm, _ := selfCol.CollectSelf(hCtx)
 				return snapCol.Health(), sm
 			},
 			SuppressionProvider:     detector.Stats,
@@ -303,7 +307,17 @@ func Run(
 			return fmt.Errorf("init local api server: %w", err)
 		}
 		if cfg.API.RequireAuthToken && cfg.API.AuthToken == "" {
-			fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token generated)\n", cfg.API.ListenAddress)
+			tokenPath := filepath.Join(filepath.Dir(cfg.Approval.AuditLogPath), "api.token")
+			if err := os.WriteFile(tokenPath, []byte(apiServer.AuthToken()+"\n"), 0o600); err != nil {
+				logger.Warn("failed to write ephemeral api token file", "path", tokenPath, "error", err)
+				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token generated)\n", cfg.API.ListenAddress)
+			} else {
+				_ = os.Chmod(tokenPath, 0o600)
+				defer func() {
+					_ = os.Remove(tokenPath)
+				}()
+				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token written with 0600 permissions to %s)\n", cfg.API.ListenAddress, tokenPath)
+			}
 		}
 		apiWG.Add(1)
 		go func() {
