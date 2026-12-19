@@ -24,9 +24,10 @@ type FileLogger struct {
 	path         string
 	maxFileBytes int64
 
-	mu       sync.Mutex
-	seq      uint64
-	lastHash string
+	mu            sync.Mutex
+	seq           uint64
+	lastHash      string
+	lastArchiveTS int64
 }
 
 // NewFileLogger initializes an append-only FileLogger with a default 50 MiB rotation limit.
@@ -301,11 +302,15 @@ func (l *FileLogger) rotateIfNeededLocked() error {
 		ext = ".jsonl"
 	}
 	ts := time.Now().UTC().UnixNano()
+	if ts <= l.lastArchiveTS {
+		ts = l.lastArchiveTS + 1
+	}
 	var archivePath string
 	for offset := int64(0); offset < 1000; offset++ {
 		candidate := fmt.Sprintf("%s.%020d%s", stem, ts+offset, ext)
 		if _, statErr := os.Stat(candidate); errors.Is(statErr, os.ErrNotExist) {
 			archivePath = candidate
+			l.lastArchiveTS = ts + offset
 			break
 		}
 	}

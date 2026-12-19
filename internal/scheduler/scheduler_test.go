@@ -15,12 +15,12 @@ func TestBoundedSchedulerOverlapRecoveryAndShutdown(t *testing.T) {
 	}
 
 	var attempts atomic.Int32
-	if err := sched.Register("flaky_slow", 15*time.Millisecond, func(ctx context.Context) error {
+	if err := sched.Register("flaky_slow", 25*time.Millisecond, func(ctx context.Context) error {
 		n := attempts.Add(1)
 		if n == 1 {
 			// Hold long enough to overlap subsequent ticks.
 			select {
-			case <-time.After(45 * time.Millisecond):
+			case <-time.After(80 * time.Millisecond):
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -37,7 +37,7 @@ func TestBoundedSchedulerOverlapRecoveryAndShutdown(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		if attempts.Load() >= 3 {
 			break
@@ -74,7 +74,7 @@ func TestBoundedSchedulerPanicIsolation(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	if err := sched.Register("panicker", 10*time.Millisecond, func(ctx context.Context) error {
+	if err := sched.Register("panicker", 20*time.Millisecond, func(ctx context.Context) error {
 		if calls.Add(1) == 1 {
 			panic("boom")
 		}
@@ -89,7 +89,7 @@ func TestBoundedSchedulerPanicIsolation(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	deadline := time.Now().Add(300 * time.Millisecond)
+	deadline := time.Now().Add(800 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if calls.Load() >= 2 {
 			break

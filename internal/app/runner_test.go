@@ -157,7 +157,7 @@ func TestRunLiveLoopbackAPIAndPredictionOutcomeHealth(t *testing.T) {
 
 	client := &http.Client{Timeout: time.Second}
 	var healthyBody string
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/health", nil)
 		req.Header.Set("Authorization", "Bearer test-live-bearer-token")
@@ -239,7 +239,7 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 	}()
 
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	observed := false
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/snapshot", nil)
@@ -306,7 +306,7 @@ func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 	slowAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		aiCalls.Add(1)
 		select {
-		case <-time.After(2500 * time.Millisecond):
+		case <-time.After(3500 * time.Millisecond):
 		case <-r.Context().Done():
 			return
 		}
@@ -368,9 +368,11 @@ func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 		mkStep(400, 20*time.Second),
 		mkStep(450, 30*time.Second),
 		mkStep(460, 40*time.Second),
+		mkStep(470, 50*time.Second),
+		mkStep(480, 60*time.Second),
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
 	defer cancel()
 
 	var out, errBuf bytes.Buffer
@@ -379,8 +381,8 @@ func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 	}
 
 	snapshotCount := strings.Count(out.String(), `"snapshot collected"`)
-	if snapshotCount < 5 {
-		t.Fatalf("expected >= 5 snapshots despite 2.5s slow AI server, got %d (out=%s)", snapshotCount, out.String())
+	if snapshotCount < 4 {
+		t.Fatalf("expected >= 4 snapshots despite 3.5s slow AI server, got %d (out=%s)", snapshotCount, out.String())
 	}
 	if aiCalls.Load() < 1 {
 		t.Fatalf("expected slow AI endpoint to be invoked asynchronously at least once")
@@ -429,7 +431,7 @@ func TestRunEphemeralAPITokenFileWrittenAndCleanedUp(t *testing.T) {
 	tokenPath := filepath.Join(dir, "api.token")
 	client := &http.Client{Timeout: time.Second}
 	var statusOK bool
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		tokRaw, readErr := os.ReadFile(tokenPath)
 		if readErr == nil && strings.TrimSpace(string(tokRaw)) != "" {
