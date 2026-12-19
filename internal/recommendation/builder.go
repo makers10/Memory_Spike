@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/memory-spike/memguard/internal/analyzer"
@@ -19,6 +21,7 @@ import (
 type Builder struct {
 	approvalMode config.OperationMode
 	highPressure float64
+	seq          atomic.Uint64
 }
 
 // NewBuilder constructs a Recommender configured with the operational safety posture.
@@ -56,17 +59,18 @@ func (b *Builder) Build(
 		appLabel = inv.Signal.Process.Name
 	}
 
+	seq := b.seq.Add(1)
 	whatHappened := summarizeWhatHappened(inv, leak, appLabel)
 	memConsumed := formatMemoryConsumed(inv)
 	baseCmp := formatBaselineComparison(inv)
-	whyUnusual := formatWhyUnusual(inv, leak)
+	whyUnusual := formatWhyUnusual(inv, leak, b.highPressure)
 	evidence := buildSupportingEvidence(inv, leak, pred)
 	uncertain := buildUncertainties(inv, leak, pred)
-	actions := b.buildSuggestedActions(inv, leak, appLabel)
+	actions := b.buildSuggestedActions(inv, leak, appLabel, seq)
 	impactAndRisk := summarizeImpactAndRisk(actions, b.approvalMode)
 
 	rec := Recommendation{
-		ID:                    fmt.Sprintf("rec-%d-%d", inv.Signal.Process.PID, now.UTC().UnixNano()),
+		ID:                    fmt.Sprintf("rec-%d-%d-%d", inv.Signal.Process.PID, now.UTC().UnixNano(), seq),
 		IncidentID:            inv.IncidentID,
 		CreatedAt:             now.UTC(),
 		WhatHappened:          whatHappened,
@@ -143,21 +147,32 @@ func summarizeWhatHappened(inv investigation.Report, leak analyzer.LeakAssessmen
 func formatMemoryConsumed(inv investigation.Report) string {
 	mibVal := float64(inv.CurrentBytes) / (1024 * 1024)
 	if inv.PreviousBytes > 0 {
-		delta := int64(inv.CurrentBytes) - int64(inv.PreviousBytes)
-		return fmt.Sprintf("%.2f MiB (%d bytes, metric=%s; prior sample=%d bytes, delta=%+d bytes)",
-			mibVal, inv.CurrentBytes, inv.Signal.MetricKind, inv.PreviousBytes, delta)
+		var deltaStr string
+		if inv.CurrentBytes >= inv.PreviousBytes {
+			deltaStr = fmt.Sprintf("+%d", inv.CurrentBytes-inv.PreviousBytes)
+		} else {
+			deltaStr = fmt.Sprintf("-%d", inv.PreviousBytes-inv.CurrentBytes)
+		}
+		return fmt.Sprintf("%.2f MiB (%d bytes, metric=%s; prior sample=%d bytes, delta=%s bytes)",
+			mibVal, inv.CurrentBytes, inv.Signal.MetricKind, inv.PreviousBytes, deltaStr)
 	}
 	return fmt.Sprintf("%.2f MiB (%d bytes, metric=%s)", mibVal, inv.CurrentBytes, inv.Signal.MetricKind)
 }
 
 func formatBaselineComparison(inv investigation.Report) string {
-	if inv.Baseline == nil || inv.Baseline.Confidence == baseline.ConfidenceInsufficient {
+	if inv.Baseline == nil || inv.Baseline.Confidence == baseline.ConfidenceInsufficient ||
+		(inv.Baseline.MetricKind != "" && inv.Baseline.MetricKind != inv.Signal.MetricKind) {
 		return "No confident historical baseline is available yet (confidence=insufficient); anomaly is evaluated against short-term session behavior only."
 	}
-	var ratio float64
-	if inv.Baseline.MedianBytes > 0 {
-		ratio = float64(inv.CurrentBytes) / float64(inv.Baseline.MedianBytes)
+	if inv.Baseline.MedianBytes == 0 {
+		return fmt.Sprintf("Current %.2f MiB compared against baseline median=0.00 MiB and P95=%.2f MiB across %d samples (baseline confidence=%s).",
+			float64(inv.CurrentBytes)/(1024*1024),
+			float64(inv.Baseline.P95Bytes)/(1024*1024),
+			inv.Baseline.SampleCount,
+			inv.Baseline.Confidence,
+		)
 	}
+	ratio := float64(inv.CurrentBytes) / float64(inv.Baseline.MedianBytes)
 	return fmt.Sprintf("Current %.2f MiB is %.2fx the historical median (%.2f MiB) and compared against P95 (%.2f MiB) across %d samples (baseline confidence=%s).",
 		float64(inv.CurrentBytes)/(1024*1024),
 		ratio,
@@ -168,7 +183,7 @@ func formatBaselineComparison(inv investigation.Report) string {
 	)
 }
 
-func formatWhyUnusual(inv investigation.Report, leak analyzer.LeakAssessment) string {
+func formatWhyUnusual(inv investigation.Report, leak analyzer.LeakAssessment, highPressure float64) string {
 	if inv.Signal.Recovered {
 		return fmt.Sprintf("Memory returned below hysteresis exit threshold (EWMA=%.2f MiB) after earlier elevation.",
 			inv.Signal.EWMABytes/(1024*1024))
@@ -180,10 +195,10 @@ func formatWhyUnusual(inv investigation.Report, leak analyzer.LeakAssessment) st
 	if inv.GrowthRatePerMin > 0 {
 		parts = append(parts, fmt.Sprintf("observed growth rate=%.2f MiB/min", inv.GrowthRatePerMin/(1024*1024)))
 	}
-	if leak.BaselineDeviationZ >= 2.0 {
+	if !math.IsNaN(leak.BaselineDeviationZ) && !math.IsInf(leak.BaselineDeviationZ, 0) && leak.BaselineDeviationZ >= 2.0 {
 		parts = append(parts, fmt.Sprintf("baseline Z-score=%.2f", leak.BaselineDeviationZ))
 	}
-	if inv.SystemPressurePct >= 80.0 {
+	if inv.SystemPressurePct >= highPressure {
 		parts = append(parts, fmt.Sprintf("host memory pressure=%.1f%%", inv.SystemPressurePct))
 	}
 	return strings.Join(parts, "; ") + "."
@@ -240,10 +255,10 @@ func buildUncertainties(inv investigation.Report, leak analyzer.LeakAssessment, 
 	return out
 }
 
-func (b *Builder) buildSuggestedActions(inv investigation.Report, leak analyzer.LeakAssessment, appLabel string) []SuggestedAction {
+func (b *Builder) buildSuggestedActions(inv investigation.Report, leak analyzer.LeakAssessment, appLabel string, seq uint64) []SuggestedAction {
 	actions := []SuggestedAction{
 		{
-			ActionID:         fmt.Sprintf("act-observe-%d", inv.Signal.Process.PID),
+			ActionID:         fmt.Sprintf("act-observe-%d-%d", inv.Signal.Process.PID, seq),
 			Kind:             "observe_trend",
 			Title:            "Continue read-only monitoring",
 			Description:      fmt.Sprintf("Monitor %q (PID %d) over upcoming intervals to confirm whether memory stabilizes, cycles via GC, or keeps climbing.", appLabel, inv.Signal.Process.PID),
@@ -253,7 +268,7 @@ func (b *Builder) buildSuggestedActions(inv investigation.Report, leak analyzer.
 			ReadOnlySafe:     true,
 		},
 		{
-			ActionID:         fmt.Sprintf("act-inspect-%d", inv.Signal.Process.PID),
+			ActionID:         fmt.Sprintf("act-inspect-%d-%d", inv.Signal.Process.PID, seq),
 			Kind:             "inspect_diagnostics",
 			Title:            "Inspect application caches or heap diagnostics manually",
 			Description:      fmt.Sprintf("Review application logs, active jobs, or runtime heap/metrics endpoints for %q without modifying OS state.", appLabel),
@@ -263,7 +278,7 @@ func (b *Builder) buildSuggestedActions(inv investigation.Report, leak analyzer.
 			ReadOnlySafe:     true,
 		},
 		{
-			ActionID:         fmt.Sprintf("act-dismiss-%d", inv.Signal.Process.PID),
+			ActionID:         fmt.Sprintf("act-dismiss-%d-%d", inv.Signal.Process.PID, seq),
 			Kind:             "dismiss_finding",
 			Title:            "Dismiss finding if workload is expected",
 			Description:      fmt.Sprintf("Dismiss this alert if %q is intentionally performing a large batch/cache task.", appLabel),
@@ -284,11 +299,11 @@ func (b *Builder) buildSuggestedActions(inv investigation.Report, leak analyzer.
 			modeNote = "Advisory only while approval.mode=read_only; switch to assisted_approval and confirm explicitly before execution."
 		}
 		actions = append(actions, SuggestedAction{
-			ActionID:         fmt.Sprintf("act-restart-%d", inv.Signal.Process.PID),
+			ActionID:         fmt.Sprintf("act-restart-%d-%d", inv.Signal.Process.PID, seq),
 			Kind:             "restart_service_advisory",
 			Title:            "Consider controlled service restart (approval required)",
 			Description:      fmt.Sprintf("Plan a graceful restart of %q (PID %d) during a safe window if memory growth threatens host stability. %s", appLabel, inv.Signal.Process.PID, modeNote),
-			ExpectedImpact:   fmt.Sprintf("Reclaims process private/resident memory (~%.2f MiB currently tracked) and relieves host pressure.", float64(inv.CurrentBytes)/(1024*1024)),
+			ExpectedImpact:   fmt.Sprintf("Reclaims process %s memory (~%.2f MiB currently tracked) and relieves host pressure.", inv.Signal.MetricKind, float64(inv.CurrentBytes)/(1024*1024)),
 			Risks:            "Interrupts in-flight requests, drops unsaved in-memory state, and causes temporary service unavailability.",
 			RequiresApproval: true,
 			ReadOnlySafe:     false,

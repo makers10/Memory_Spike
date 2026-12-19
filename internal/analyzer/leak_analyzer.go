@@ -3,6 +3,7 @@ package analyzer
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -54,10 +55,18 @@ func NewTrendLeakAnalyzer(cfg Config) *TrendLeakAnalyzer {
 		cfg.MinObservationSpan = def.MinObservationSpan
 	}
 	if cfg.StrongMinSamples < cfg.MinSamples {
-		cfg.StrongMinSamples = def.StrongMinSamples
+		if def.StrongMinSamples >= cfg.MinSamples {
+			cfg.StrongMinSamples = def.StrongMinSamples
+		} else {
+			cfg.StrongMinSamples = cfg.MinSamples
+		}
 	}
 	if cfg.StrongMinObservationSpan < cfg.MinObservationSpan {
-		cfg.StrongMinObservationSpan = def.StrongMinObservationSpan
+		if def.StrongMinObservationSpan >= cfg.MinObservationSpan {
+			cfg.StrongMinObservationSpan = def.StrongMinObservationSpan
+		} else {
+			cfg.StrongMinObservationSpan = cfg.MinObservationSpan
+		}
 	}
 	if cfg.MinSlopeBytesPerMin <= 0 {
 		cfg.MinSlopeBytesPerMin = def.MinSlopeBytesPerMin
@@ -94,11 +103,16 @@ func (a *TrendLeakAnalyzer) Analyze(
 		obsSpan = points[len(points)-1].at.Sub(points[0].at)
 	}
 
-	var baselineZ float64
-	if report.Baseline != nil &&
+	hasMatchingBaseline := report.Baseline != nil &&
 		report.Baseline.Confidence != baseline.ConfidenceInsufficient &&
-		report.Baseline.StdDevBytes > 0 && len(points) > 0 {
+		(report.Baseline.MetricKind == "" || report.Baseline.MetricKind == report.Signal.MetricKind)
+
+	var baselineZ float64
+	if hasMatchingBaseline && report.Baseline.StdDevBytes > 0 && len(points) > 0 {
 		baselineZ = (float64(points[len(points)-1].bytes) - report.Baseline.MeanBytes) / report.Baseline.StdDevBytes
+		if math.IsNaN(baselineZ) || math.IsInf(baselineZ, 0) {
+			baselineZ = 0
+		}
 	}
 
 	if len(points) < a.cfg.MinSamples || obsSpan < a.cfg.MinObservationSpan {
@@ -124,24 +138,28 @@ func (a *TrendLeakAnalyzer) Analyze(
 	slopeBpm, monoRatio := computeSlopeAndMonotonicity(points)
 	firstVal := points[0].bytes
 	lastVal := points[len(points)-1].bytes
-	var netGain int64
+	netGainPositive := lastVal > firstVal
+	var netGainMag uint64
+	var netGainStr string
 	if lastVal >= firstVal {
-		netGain = int64(lastVal - firstVal)
+		netGainMag = lastVal - firstVal
+		netGainStr = fmt.Sprintf("+%d", netGainMag)
 	} else {
-		netGain = -int64(firstVal - lastVal)
+		netGainMag = firstVal - lastVal
+		netGainStr = fmt.Sprintf("-%d", netGainMag)
 	}
 
 	evidence := []string{
 		fmt.Sprintf("samples=%d span=%s metric=%s", len(points), obsSpan.Round(time.Second), report.Signal.MetricKind),
-		fmt.Sprintf("net_change=%+d bytes slope=%.2f bytes/min monotonic_ratio=%.2f", netGain, slopeBpm, monoRatio),
+		fmt.Sprintf("net_change=%s bytes slope=%.2f bytes/min monotonic_ratio=%.2f", netGainStr, slopeBpm, monoRatio),
 	}
-	if report.Baseline != nil && report.Baseline.Confidence != baseline.ConfidenceInsufficient {
+	if hasMatchingBaseline {
 		evidence = append(evidence, fmt.Sprintf("baseline_z=%.2f (median=%d p95=%d)", baselineZ, report.Baseline.MedianBytes, report.Baseline.P95Bytes))
 	} else {
 		limitations = append(limitations, "historical application baseline is insufficient; assessment relies on session trend only")
 	}
 
-	if report.Signal.Recovered || slopeBpm < a.cfg.MinSlopeBytesPerMin || netGain <= 0 || monoRatio < 0.45 {
+	if report.Signal.Recovered || slopeBpm < a.cfg.MinSlopeBytesPerMin || !netGainPositive || monoRatio < 0.45 {
 		return LeakAssessment{
 			Process:            report.Signal.Process,
 			Verdict:            VerdictNoEvidence,
@@ -157,19 +175,23 @@ func (a *TrendLeakAnalyzer) Analyze(
 		}, nil
 	}
 
-	aboveBaseline := report.Baseline == nil ||
-		report.Baseline.Confidence == baseline.ConfidenceInsufficient ||
+	aboveBaseline := !hasMatchingBaseline ||
 		baselineZ >= 2.0 ||
 		lastVal > report.Baseline.P95Bytes
 
+	majorReclaim := hasMajorRecentReclaim(points, 0.20)
 	if len(points) >= a.cfg.StrongMinSamples &&
 		obsSpan >= a.cfg.StrongMinObservationSpan &&
 		monoRatio >= 0.75 &&
-		uint64(netGain) >= a.cfg.MinNetGainBytes &&
-		aboveBaseline {
-		conf := 0.80
-		if report.Baseline != nil && report.Baseline.Confidence == baseline.ConfidenceHigh {
-			conf = 0.88
+		netGainMag >= a.cfg.MinNetGainBytes &&
+		aboveBaseline &&
+		!majorReclaim {
+		conf := 0.72
+		if hasMatchingBaseline {
+			conf = 0.80
+			if report.Baseline.Confidence == baseline.ConfidenceHigh {
+				conf = 0.88
+			}
 		}
 		return LeakAssessment{
 			Process:            report.Signal.Process,
@@ -186,7 +208,10 @@ func (a *TrendLeakAnalyzer) Analyze(
 		}, nil
 	}
 
-	if monoRatio >= 0.55 && uint64(netGain) >= a.cfg.MinNetGainBytes/2 {
+	if monoRatio >= 0.55 && netGainMag >= a.cfg.MinNetGainBytes/2 && aboveBaseline {
+		if majorReclaim {
+			limitations = append(limitations, "recent meaningful memory reclaim observed; strong growth verdict downgraded pending further samples")
+		}
 		return LeakAssessment{
 			Process:            report.Signal.Process,
 			Verdict:            VerdictPossibleLeak,
@@ -251,7 +276,36 @@ func collectMatchingPoints(report investigation.Report, history []metrics.Proces
 	sort.Slice(points, func(i, j int) bool {
 		return points[i].at.Before(points[j].at)
 	})
+	// Deduplicate identical timestamps, keeping the latest observed value.
+	if len(points) > 1 {
+		dedup := points[:0]
+		for _, p := range points {
+			if len(dedup) > 0 && dedup[len(dedup)-1].at.Equal(p.at) {
+				dedup[len(dedup)-1] = p
+			} else {
+				dedup = append(dedup, p)
+			}
+		}
+		points = dedup
+	}
 	return points
+}
+
+func hasMajorRecentReclaim(points []trendPoint, dropFrac float64) bool {
+	if len(points) < 3 {
+		return false
+	}
+	var peak uint64
+	for _, p := range points {
+		if p.bytes > peak {
+			peak = p.bytes
+		}
+	}
+	if peak == 0 {
+		return false
+	}
+	last := points[len(points)-1].bytes
+	return last < peak && float64(peak-last)/float64(peak) >= dropFrac
 }
 
 func computeSlopeAndMonotonicity(points []trendPoint) (slopeBpm float64, monoRatio float64) {

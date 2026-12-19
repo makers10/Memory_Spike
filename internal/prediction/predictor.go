@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -48,10 +49,17 @@ type sysPoint struct {
 	totalRAM    uint64
 }
 
+const (
+	maxTrackedProcSeries = 500
+	procMissEvictTicks   = 3
+	maxRelativeErrorCap  = 10.0
+)
+
 type procSeries struct {
-	identity metrics.ProcessIdentity
-	kind     metrics.MemoryMetricKind
-	points   []procPoint
+	identity     metrics.ProcessIdentity
+	kind         metrics.MemoryMetricKind
+	points       []procPoint
+	missingTicks int
 }
 
 type pendingForecast struct {
@@ -134,7 +142,9 @@ func (p *TrendPredictor) ObserveSnapshot(ctx context.Context, snap metrics.Metri
 		totalRAM:    snap.System.Memory.TotalRAMBytes,
 	})
 	if len(p.sysHistory) > p.cfg.MaxSamplesPerSeries {
-		p.sysHistory = p.sysHistory[len(p.sysHistory)-p.cfg.MaxSamplesPerSeries:]
+		drop := len(p.sysHistory) - p.cfg.MaxSamplesPerSeries
+		copy(p.sysHistory, p.sysHistory[drop:])
+		p.sysHistory = p.sysHistory[:p.cfg.MaxSamplesPerSeries]
 	}
 
 	seen := make(map[int32]struct{}, len(snap.Processes))
@@ -154,21 +164,51 @@ func (p *TrendPredictor) ObserveSnapshot(ctx context.Context, snap metrics.Metri
 		}
 		ser, exists := p.procs[pid]
 		if !exists || !ser.identity.Matches(proc.Identity) || ser.kind != proc.Memory.PrimaryKind {
+			if !exists && len(p.procs) >= maxTrackedProcSeries {
+				p.evictOldestSeriesLocked()
+			}
 			ser = &procSeries{identity: proc.Identity, kind: proc.Memory.PrimaryKind}
 			p.procs[pid] = ser
 		}
+		ser.missingTicks = 0
 		ser.points = append(ser.points, procPoint{at: pts, bytes: val})
 		if len(ser.points) > p.cfg.MaxSamplesPerSeries {
-			ser.points = ser.points[len(ser.points)-p.cfg.MaxSamplesPerSeries:]
+			drop := len(ser.points) - p.cfg.MaxSamplesPerSeries
+			copy(ser.points, ser.points[drop:])
+			ser.points = ser.points[:p.cfg.MaxSamplesPerSeries]
 		}
 	}
 
-	for pid := range p.procs {
-		if _, alive := seen[pid]; !alive {
+	for pid, ser := range p.procs {
+		if _, alive := seen[pid]; alive {
+			continue
+		}
+		ser.missingTicks++
+		if ser.missingTicks >= procMissEvictTicks {
 			delete(p.procs, pid)
 		}
 	}
 	return nil
+}
+
+func (p *TrendPredictor) evictOldestSeriesLocked() {
+	var victimPID int32
+	var victimAt time.Time
+	found := false
+	for pid, ser := range p.procs {
+		var last time.Time
+		if len(ser.points) > 0 {
+			last = ser.points[len(ser.points)-1].at
+		}
+		if !found || last.Before(victimAt) {
+			victimPID = pid
+			victimAt = last
+			found = true
+		}
+	}
+	if found {
+		delete(p.procs, victimPID)
+	}
 }
 
 // Reset clears all in-memory forecast series, pending evaluations, and error history.
@@ -212,6 +252,7 @@ func (p *TrendPredictor) PredictProcess(
 	meanRelErr := p.meanRelativeErrorLocked()
 	p.mu.Unlock()
 
+	sort.Slice(pts, func(i, j int) bool { return pts[i].at.Before(pts[j].at) })
 	if len(pts) < p.cfg.MinSamples || pts[len(pts)-1].at.Sub(pts[0].at) < p.cfg.MinObservationSpan {
 		return MemoryPrediction{
 			TargetAppKey:        identity.AppKey,
@@ -263,9 +304,9 @@ func (p *TrendPredictor) PredictProcess(
 		TargetAppKey:        identity.AppKey,
 		MetricKind:          kind,
 		Horizon:             horizon,
-		PredictedBytes:      uint64(math.Round(projected)),
-		LowerBoundBytes:     uint64(math.Round(lower)),
-		UpperBoundBytes:     uint64(math.Round(upper)),
+		PredictedBytes:      safeRoundUint64(projected),
+		LowerBoundBytes:     safeRoundUint64(lower),
+		UpperBoundBytes:     safeRoundUint64(upper),
 		Confidence:          conf,
 		PressureRisk:        risk,
 		InsufficientHistory: false,
@@ -294,6 +335,7 @@ func (p *TrendPredictor) PredictSystemPressure(ctx context.Context, horizon time
 	meanRelErr := p.meanRelativeErrorLocked()
 	p.mu.Unlock()
 
+	sort.Slice(sys, func(i, j int) bool { return sys[i].at.Before(sys[j].at) })
 	if len(sys) < p.cfg.MinSamples || sys[len(sys)-1].at.Sub(sys[0].at) < p.cfg.MinObservationSpan {
 		return RiskUncertain, 0.20, nil
 	}
@@ -339,6 +381,9 @@ func (p *TrendPredictor) RecordOutcome(ctx context.Context, pred MemoryPredictio
 	}
 	if pred.TargetAppKey == "" {
 		return ErrorRecord{}, errors.New("prediction target_app_key must be non-empty")
+	}
+	if pred.InsufficientHistory {
+		return ErrorRecord{}, errors.New("cannot record outcome for insufficient-history prediction")
 	}
 
 	rec := buildErrorRecord(pred, actualBytes, time.Now().UTC())
@@ -412,7 +457,11 @@ func (p *TrendPredictor) EvaluatePending(ctx context.Context, snap metrics.Metri
 func (p *TrendPredictor) enqueuePendingLocked(id metrics.ProcessIdentity, pred MemoryPrediction, dueAt time.Time) {
 	const maxPending = 100
 	for _, existing := range p.pending {
-		if existing.identity.Matches(id) && existing.pred.Horizon == pred.Horizon && dueAt.Sub(existing.dueAt) < pred.Horizon/2 {
+		diff := dueAt.Sub(existing.dueAt)
+		if diff < 0 {
+			diff = -diff
+		}
+		if existing.identity.Matches(id) && existing.pred.Horizon == pred.Horizon && diff < pred.Horizon/2 {
 			return
 		}
 	}
@@ -422,15 +471,30 @@ func (p *TrendPredictor) enqueuePendingLocked(id metrics.ProcessIdentity, pred M
 		dueAt:    dueAt,
 	})
 	if len(p.pending) > maxPending {
-		p.pending = p.pending[len(p.pending)-maxPending:]
+		drop := len(p.pending) - maxPending
+		copy(p.pending, p.pending[drop:])
+		p.pending = p.pending[:maxPending]
 	}
 }
 
 func (p *TrendPredictor) appendErrorLocked(rec ErrorRecord) {
 	p.errors = append(p.errors, rec)
 	if len(p.errors) > 200 {
-		p.errors = p.errors[len(p.errors)-200:]
+		drop := len(p.errors) - 200
+		copy(p.errors, p.errors[drop:])
+		p.errors = p.errors[:200]
 	}
+}
+
+func safeRoundUint64(v float64) uint64 {
+	if math.IsNaN(v) || math.IsInf(v, -1) || v <= 0 {
+		return 0
+	}
+	r := math.Round(v)
+	if math.IsInf(r, 1) || r >= float64(math.MaxUint64) {
+		return math.MaxUint64
+	}
+	return uint64(r)
 }
 
 func buildErrorRecord(pred MemoryPrediction, actualBytes uint64, at time.Time) ErrorRecord {
@@ -440,16 +504,19 @@ func buildErrorRecord(pred MemoryPrediction, actualBytes uint64, at time.Time) E
 	} else {
 		absErr = pred.PredictedBytes - actualBytes
 	}
-	denom := float64(actualBytes)
-	if denom < 1 {
-		denom = 1
+	var relErr float64
+	if actualBytes > 0 {
+		relErr = float64(absErr) / float64(actualBytes)
+		if relErr > maxRelativeErrorCap {
+			relErr = maxRelativeErrorCap
+		}
 	}
 	return ErrorRecord{
 		PredictionID:   fmt.Sprintf("pred-%s-%d", pred.TargetAppKey, pred.GeneratedAt.UTC().UnixNano()),
 		PredictedBytes: pred.PredictedBytes,
 		ActualBytes:    actualBytes,
 		AbsErrorBytes:  absErr,
-		RelativeError:  float64(absErr) / denom,
+		RelativeError:  relErr,
 		EvaluatedAt:    at.UTC(),
 	}
 }

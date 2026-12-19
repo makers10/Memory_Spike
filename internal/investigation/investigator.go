@@ -3,6 +3,7 @@ package investigation
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/memory-spike/memguard/internal/baseline"
@@ -25,6 +26,7 @@ type Options struct {
 // before forming bounded, uncertainty-aware hypotheses.
 type EvidenceInvestigator struct {
 	opts Options
+	seq  atomic.Uint64
 }
 
 // NewEvidenceInvestigator builds a safe, fact-first Investigator.
@@ -66,7 +68,9 @@ func (e *EvidenceInvestigator) Investigate(
 			matchedProc = p
 		}
 		if p.Identity.PPID == signal.Process.PID && p.Identity.PID != signal.Process.PID {
-			children = append(children, p.Identity)
+			if p.Identity.StartTime.IsZero() || signal.Process.StartTime.IsZero() || !p.Identity.StartTime.Before(signal.Process.StartTime) {
+				children = append(children, p.Identity)
+			}
 		}
 		if signal.Process.PPID > 0 && p.Identity.PID == signal.Process.PPID {
 			parentName = p.Identity.Name
@@ -83,10 +87,13 @@ func (e *EvidenceInvestigator) Investigate(
 		processAge = now.Sub(signal.Process.StartTime)
 	}
 
-	prevBytes, hasPrev := e.lookupPreviousBytes(ctx, signal, now)
+	prevBytes, hasPrev, lookupErr := e.lookupPreviousBytes(ctx, signal, now)
 
 	facts := make([]EvidenceItem, 0, 10)
 	var uncertainties []string
+	if lookupErr != nil {
+		uncertainties = append(uncertainties, fmt.Sprintf("historical lookup failed: %v", lookupErr))
+	}
 
 	facts = append(facts, EvidenceItem{
 		Name:   "current_memory",
@@ -132,7 +139,8 @@ func (e *EvidenceInvestigator) Investigate(
 		},
 	)
 
-	if signal.Baseline != nil && signal.Baseline.Confidence != baseline.ConfidenceInsufficient {
+	if signal.Baseline != nil && signal.Baseline.Confidence != baseline.ConfidenceInsufficient &&
+		(signal.Baseline.MetricKind == "" || signal.Baseline.MetricKind == signal.MetricKind) {
 		facts = append(facts, EvidenceItem{
 			Name: "historical_baseline",
 			Value: fmt.Sprintf("median=%d p95=%d samples=%d confidence=%s",
@@ -152,7 +160,7 @@ func (e *EvidenceInvestigator) Investigate(
 	}
 
 	if matchedProc != nil {
-		facts = appendOSMemoryFacts(facts, matchedProc.Memory)
+		facts = appendOSMemoryFacts(facts, snapshot.System.Platform, matchedProc.Memory)
 	}
 
 	insufficientData := !hasPrev && (signal.Baseline == nil || signal.Baseline.Confidence == baseline.ConfidenceInsufficient)
@@ -162,10 +170,11 @@ func (e *EvidenceInvestigator) Investigate(
 	}
 	uncertainties = append(uncertainties, "OS-level memory metrics alone cannot identify internal object allocation call sites")
 
-	hypotheses := buildBoundedHypotheses(signal, procCPU, snapshot.System.Memory.MemoryPressurePercent, snapshot.System.Memory.SwapUsedBytes, len(children), insufficientData, e.opts.HighPressure, uncertainties)
+	hypotheses := buildBoundedHypotheses(signal, procCPU, snapshot.System.Memory.MemoryPressurePercent, snapshot.System.Memory.SwapUsedBytes, len(children), insufficientData, e.opts.HighPressure, uncertainties, facts)
 
+	seq := e.seq.Add(1)
 	return Report{
-		IncidentID:        fmt.Sprintf("inc-%d-%d", signal.Process.PID, now.UTC().UnixNano()),
+		IncidentID:        fmt.Sprintf("inc-%d-%d-%d", signal.Process.PID, now.UTC().UnixNano(), seq),
 		CreatedAt:         now.UTC(),
 		Signal:            signal,
 		PreviousBytes:     prevBytes,
@@ -187,13 +196,16 @@ func (e *EvidenceInvestigator) Investigate(
 	}, nil
 }
 
-func (e *EvidenceInvestigator) lookupPreviousBytes(ctx context.Context, sig detection.Signal, now time.Time) (uint64, bool) {
+func (e *EvidenceInvestigator) lookupPreviousBytes(ctx context.Context, sig detection.Signal, now time.Time) (uint64, bool, error) {
 	if e.opts.HistoryLookup == nil || sig.Process.AppKey == "" {
-		return 0, false
+		return 0, false, nil
 	}
 	hist, err := e.opts.HistoryLookup(ctx, sig.Process.AppKey, now.Add(-e.opts.Lookback), 200)
-	if err != nil || len(hist) == 0 {
-		return 0, false
+	if err != nil {
+		return 0, false, err
+	}
+	if len(hist) == 0 {
+		return 0, false, nil
 	}
 	// Walk backwards to find the most recent prior sample for the exact same PID+StartTime+Name.
 	for i := len(hist) - 1; i >= 0; i-- {
@@ -205,49 +217,52 @@ func (e *EvidenceInvestigator) lookupPreviousBytes(ctx context.Context, sig dete
 			continue
 		}
 		if v, ok := h.Memory.PrimaryValue(); ok && h.Memory.PrimaryKind == sig.MetricKind {
-			return v, true
+			return v, true, nil
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
-func appendOSMemoryFacts(facts []EvidenceItem, mem metrics.ProcessMemoryMetrics) []EvidenceItem {
+func formatOptUint64(p *uint64) string {
+	if p == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%d", *p)
+}
+
+func appendOSMemoryFacts(facts []EvidenceItem, platform metrics.PlatformKind, mem metrics.ProcessMemoryMetrics) []EvidenceItem {
 	if mem.WorkingSetBytes != nil || mem.PrivateBytes != nil {
-		ws := uint64(0)
-		pb := uint64(0)
-		if mem.WorkingSetBytes != nil {
-			ws = *mem.WorkingSetBytes
-		}
-		if mem.PrivateBytes != nil {
-			pb = *mem.PrivateBytes
-		}
 		facts = append(facts, EvidenceItem{
 			Name:   "windows_memory_breakdown",
-			Value:  fmt.Sprintf("working_set=%d private_bytes=%d", ws, pb),
+			Value:  fmt.Sprintf("working_set=%s private_bytes=%s", formatOptUint64(mem.WorkingSetBytes), formatOptUint64(mem.PrivateBytes)),
 			Source: "os.windows",
 		})
 	}
 	if mem.RSSBytes != nil || mem.VMSBytes != nil {
-		rss, vms, shared, swap := uint64(0), uint64(0), uint64(0), uint64(0)
-		if mem.RSSBytes != nil {
-			rss = *mem.RSSBytes
-		}
-		if mem.VMSBytes != nil {
-			vms = *mem.VMSBytes
-		}
-		if mem.SharedBytes != nil {
-			shared = *mem.SharedBytes
-		}
-		if mem.SwapBytes != nil {
-			swap = *mem.SwapBytes
+		source := "os.posix"
+		switch platform {
+		case metrics.PlatformLinux:
+			source = "os.linux"
+		case metrics.PlatformDarwin:
+			source = "os.darwin"
 		}
 		facts = append(facts, EvidenceItem{
 			Name:   "linux_memory_breakdown",
-			Value:  fmt.Sprintf("rss=%d vms=%d shared=%d swap=%d", rss, vms, shared, swap),
-			Source: "os.linux",
+			Value:  fmt.Sprintf("rss=%s vms=%s shared=%s swap=%s", formatOptUint64(mem.RSSBytes), formatOptUint64(mem.VMSBytes), formatOptUint64(mem.SharedBytes), formatOptUint64(mem.SwapBytes)),
+			Source: source,
 		})
 	}
 	return facts
+}
+
+func filterPresentFactIDs(candidates []string, present map[string]struct{}) []string {
+	var out []string
+	for _, id := range candidates {
+		if _, ok := present[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func buildBoundedHypotheses(
@@ -259,12 +274,17 @@ func buildBoundedHypotheses(
 	insufficient bool,
 	highPressure float64,
 	uncertainties []string,
+	facts []EvidenceItem,
 ) []Hypothesis {
+	present := make(map[string]struct{}, len(facts))
+	for _, f := range facts {
+		present[f.Name] = struct{}{}
+	}
 	if sig.Recovered {
 		return []Hypothesis{{
 			Summary:       "Memory consumption dropped below the recovery threshold, consistent with temporary workload release or garbage collection.",
 			Confidence:    minFloat(0.75, sig.Confidence),
-			SupportingIDs: []string{"current_memory", "growth_rate_per_min"},
+			SupportingIDs: filterPresentFactIDs([]string{"current_memory", "growth_rate_per_min"}, present),
 			Uncertainties: uncertainties,
 		}}
 	}
@@ -273,7 +293,7 @@ func buildBoundedHypotheses(
 		return []Hypothesis{{
 			Summary:       "Insufficient historical evidence to attribute a specific root cause beyond the current memory elevation.",
 			Confidence:    0.30,
-			SupportingIDs: []string{"current_memory", "system_memory_pressure"},
+			SupportingIDs: filterPresentFactIDs([]string{"current_memory", "system_memory_pressure"}, present),
 			Uncertainties: uncertainties,
 		}}
 	}
@@ -283,7 +303,7 @@ func buildBoundedHypotheses(
 		out = append(out, Hypothesis{
 			Summary:       "Sustained upward memory trend may indicate retained heap allocations, unbounded caches, or deferred cleanup.",
 			Confidence:    minFloat(0.75, sig.Confidence),
-			SupportingIDs: []string{"current_memory", "previous_memory", "growth_rate_per_min", "historical_baseline"},
+			SupportingIDs: filterPresentFactIDs([]string{"current_memory", "previous_memory", "growth_rate_per_min", "historical_baseline"}, present),
 			Uncertainties: uncertainties,
 		})
 	}
@@ -291,7 +311,7 @@ func buildBoundedHypotheses(
 		out = append(out, Hypothesis{
 			Summary:       "Elevated process CPU alongside memory expansion is consistent with active compute or batch processing workload.",
 			Confidence:    0.55,
-			SupportingIDs: []string{"process_cpu_percent", "current_memory"},
+			SupportingIDs: filterPresentFactIDs([]string{"process_cpu_percent", "current_memory"}, present),
 			Uncertainties: uncertainties,
 		})
 	}
@@ -299,7 +319,7 @@ func buildBoundedHypotheses(
 		out = append(out, Hypothesis{
 			Summary:       "System-wide memory pressure, swap usage, or child worker processes are contributing to host resource contention.",
 			Confidence:    0.60,
-			SupportingIDs: []string{"system_memory_pressure", "swap_activity", "process_lineage"},
+			SupportingIDs: filterPresentFactIDs([]string{"system_memory_pressure", "swap_activity", "process_lineage"}, present),
 			Uncertainties: uncertainties,
 		})
 	}
@@ -307,7 +327,7 @@ func buildBoundedHypotheses(
 		out = append(out, Hypothesis{
 			Summary:       "Process memory exceeds recent reference levels without sustained monotonic growth; may reflect normal working-set expansion.",
 			Confidence:    minFloat(0.50, sig.Confidence),
-			SupportingIDs: []string{"current_memory", "growth_rate_per_min"},
+			SupportingIDs: filterPresentFactIDs([]string{"current_memory", "growth_rate_per_min"}, present),
 			Uncertainties: uncertainties,
 		})
 	}
