@@ -163,3 +163,78 @@ func TestFileLoggerRotationPreservesFullHashChainIntegrity(t *testing.T) {
 		t.Fatalf("expected VerifyIntegrity to catch tampered rotated archive")
 	}
 }
+
+func TestFileLoggerQueryReturnsMostRecentAndIgnoresNonArchiveSiblingsAndCallerHash(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.jsonl")
+
+	// Unrelated sibling file matching prefix/suffix must be ignored.
+	if err := os.WriteFile(filepath.Join(dir, "audit.backup.jsonl"), []byte("not json\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile sibling: %v", err)
+	}
+
+	fl, err := audit.NewFileLoggerWithOptions(logPath, 400)
+	if err != nil {
+		t.Fatalf("NewFileLoggerWithOptions: %v", err)
+	}
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+
+	// ENT-05: Caller-provided "hash" metadata must not corrupt hash chain.
+	for i := 0; i < 12; i++ {
+		if err := fl.Record(ctx, audit.Record{
+			EventID:   "evt-num-" + string(rune('a'+i)),
+			Timestamp: t0.Add(time.Duration(i) * time.Second),
+			Type:      audit.EventProposalCreated,
+			Actor:     "op",
+			Summary:   "recent query payload with enough bytes to trigger rotation",
+			Metadata:  map[string]string{"hash": "caller-supplied", "prev_hash": "caller-prev"},
+		}); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+
+	if err := fl.VerifyIntegrity(ctx); err != nil {
+		t.Fatalf("VerifyIntegrity failed with caller hash metadata & sibling file: %v", err)
+	}
+
+	// ENT-03: Query with limit=5 must return the newest 5 records (h, i, j, k, l).
+	recent, err := fl.Query(ctx, time.Time{}, 5)
+	if err != nil || len(recent) != 5 {
+		t.Fatalf("expected 5 recent records, got %d err=%v", len(recent), err)
+	}
+	if recent[0].EventID != "evt-num-h" || recent[4].EventID != "evt-num-l" {
+		t.Fatalf("expected evt-num-h..evt-num-l, got %s..%s", recent[0].EventID, recent[4].EventID)
+	}
+
+	// ENT-06: Future-dated archive timestamp across restart must still order monotonically.
+	futureArchive := filepath.Join(dir, "audit.04000000000000000000.jsonl")
+	if err := os.WriteFile(futureArchive, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile future archive: %v", err)
+	}
+	flReopen, err := audit.NewFileLoggerWithOptions(logPath, 100)
+	if err != nil {
+		t.Fatalf("reopen with future archive: %v", err)
+	}
+	if err := flReopen.Record(ctx, audit.Record{
+		Timestamp: t0.Add(time.Minute),
+		Type:      audit.EventActionApproved,
+		Actor:     "op",
+		Summary:   "post-restart entry after future archive timestamp",
+	}); err != nil {
+		t.Fatalf("Record after future archive: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.04000000000000000001.jsonl")); err != nil {
+		t.Fatalf("expected rotated archive timestamp 04000000000000000001 after restart, got: %v", err)
+	}
+	// Oversized record (> 256 KiB) must be rejected before bricking bufio.Scanner.
+	huge := strings.Repeat("x", 300*1024)
+	if err := flReopen.Record(ctx, audit.Record{
+		Timestamp: t0.Add(time.Minute),
+		Type:      audit.EventActionApproved,
+		Actor:     "op",
+		Summary:   huge,
+	}); err == nil {
+		t.Fatalf("expected oversized audit record to be rejected")
+	}
+}

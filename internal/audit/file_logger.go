@@ -11,12 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const defaultMaxAuditFileBytes int64 = 50 * 1024 * 1024
+const (
+	defaultMaxAuditFileBytes int64 = 50 * 1024 * 1024
+	maxAuditRecordBytes            = 256 * 1024
+)
 
 // FileLogger persists immutable audit entries to an append-only JSONL file
 // with restrictive permissions (0600), size-based rotation, and SHA-256 hash chaining.
@@ -56,12 +60,18 @@ func NewFileLoggerWithOptions(path string, maxFileBytes int64) (*FileLogger, err
 	if err := fl.loadChainTail(); err != nil {
 		return nil, err
 	}
+	// Reject symlink active log path to prevent redirection/chmod attacks.
+	if err := rejectSymlink(path); err != nil {
+		return nil, err
+	}
 	// Touch file with 0600 permissions if it doesn't exist yet.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open audit log %q: %w", path, err)
 	}
-	_ = f.Close()
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("close audit log %q: %w", path, err)
+	}
 	_ = os.Chmod(path, 0o600)
 	return fl, nil
 }
@@ -93,6 +103,7 @@ func (l *FileLogger) Record(ctx context.Context, entry Record) error {
 	for k, v := range entry.Metadata {
 		meta[k] = v
 	}
+	delete(meta, "hash")
 	meta["prev_hash"] = l.lastHash
 	entry.Metadata = meta
 	entryHash := computeRecordHash(entry)
@@ -102,8 +113,14 @@ func (l *FileLogger) Record(ctx context.Context, entry Record) error {
 	if err != nil {
 		return fmt.Errorf("marshal audit record: %w", err)
 	}
+	if len(line)+1 > maxAuditRecordBytes {
+		return fmt.Errorf("audit record exceeds maximum size of %d bytes", maxAuditRecordBytes)
+	}
 
 	if err := l.rotateIfNeededLocked(); err != nil {
+		return err
+	}
+	if err := rejectSymlink(l.path); err != nil {
 		return err
 	}
 
@@ -111,20 +128,36 @@ func (l *FileLogger) Record(ctx context.Context, entry Record) error {
 	if err != nil {
 		return fmt.Errorf("open audit log for append: %w", err)
 	}
-	defer f.Close()
 
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("write audit record: %w", err)
+	prevSize := int64(0)
+	if info, statErr := f.Stat(); statErr == nil {
+		prevSize = info.Size()
 	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync audit record: %w", err)
+	payload := append(line, '\n')
+	if n, err := f.Write(payload); err != nil || n != len(payload) {
+		_ = f.Truncate(prevSize)
+		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("write audit record: %w", err)
+		}
+		return fmt.Errorf("short write on audit record: wrote %d of %d bytes", n, len(payload))
 	}
-
+	// Record is now durably in the file stream; advance lastHash even if Sync returns an error
+	// so subsequent appends keep a valid chain instead of forking from the old prev_hash.
 	l.lastHash = entryHash
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return fmt.Errorf("sync audit record: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close audit record: %w", closeErr)
+	}
 	return nil
 }
 
-// Query reads audit records at or after since, up to limit entries.
+// Query returns up to the most recent limit audit records at or after since
+// in chronological (oldest-to-newest) order.
 func (l *FileLogger) Query(ctx context.Context, since time.Time, limit int) ([]Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -136,7 +169,9 @@ func (l *FileLogger) Query(ctx context.Context, since time.Time, limit int) ([]R
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	var out []Record
+	ring := make([]Record, 0, min(limit, 64))
+	ringFull := false
+	head := 0
 	for _, seg := range l.orderedSegmentsLocked() {
 		f, err := os.Open(seg)
 		if errors.Is(err, os.ErrNotExist) {
@@ -164,10 +199,14 @@ func (l *FileLogger) Query(ctx context.Context, since time.Time, limit int) ([]R
 			if !since.IsZero() && rec.Timestamp.Before(since) {
 				continue
 			}
-			out = append(out, rec)
-			if len(out) >= limit {
-				_ = f.Close()
-				return out, nil
+			if !ringFull {
+				ring = append(ring, rec)
+				if len(ring) == limit {
+					ringFull = true
+				}
+			} else {
+				ring[head] = rec
+				head = (head + 1) % limit
 			}
 		}
 		scanErr := scanner.Err()
@@ -176,6 +215,12 @@ func (l *FileLogger) Query(ctx context.Context, since time.Time, limit int) ([]R
 			return nil, fmt.Errorf("scan audit log: %w", scanErr)
 		}
 	}
+	if !ringFull || head == 0 {
+		return ring, nil
+	}
+	out := make([]Record, len(ring))
+	n := copy(out, ring[head:])
+	copy(out[n:], ring[:head])
 	return out, nil
 }
 
@@ -247,7 +292,10 @@ func (l *FileLogger) VerifyIntegrity(ctx context.Context) error {
 }
 
 func (l *FileLogger) loadChainTail() error {
-	segs := l.orderedSegmentsLocked()
+	segs, maxTS := l.orderedSegmentsWithMaxTSLocked()
+	if maxTS > l.lastArchiveTS {
+		l.lastArchiveTS = maxTS
+	}
 	// Check active log first, falling back to latest non-empty archive if active log is freshly rotated.
 	for i := len(segs) - 1; i >= 0; i-- {
 		f, err := os.Open(segs[i])
@@ -292,8 +340,17 @@ func (l *FileLogger) rotateIfNeededLocked() error {
 	if l.maxFileBytes <= 0 {
 		return nil
 	}
-	info, err := os.Stat(l.path)
-	if err != nil || info.Size() < l.maxFileBytes {
+	info, err := os.Lstat(l.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat audit log for rotation: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to rotate symlinked audit log")
+	}
+	if info.Size() < l.maxFileBytes {
 		return nil
 	}
 	ext := filepath.Ext(l.path)
@@ -308,7 +365,7 @@ func (l *FileLogger) rotateIfNeededLocked() error {
 	var archivePath string
 	for offset := int64(0); offset < 1000; offset++ {
 		candidate := fmt.Sprintf("%s.%020d%s", stem, ts+offset, ext)
-		if _, statErr := os.Stat(candidate); errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Lstat(candidate); errors.Is(statErr, os.ErrNotExist) {
 			archivePath = candidate
 			l.lastArchiveTS = ts + offset
 			break
@@ -331,6 +388,11 @@ func (l *FileLogger) rotateIfNeededLocked() error {
 }
 
 func (l *FileLogger) orderedSegmentsLocked() []string {
+	segs, _ := l.orderedSegmentsWithMaxTSLocked()
+	return segs
+}
+
+func (l *FileLogger) orderedSegmentsWithMaxTSLocked() ([]string, int64) {
 	dir := filepath.Dir(l.path)
 	base := filepath.Base(l.path)
 	ext := filepath.Ext(base)
@@ -342,19 +404,46 @@ func (l *FileLogger) orderedSegmentsLocked() []string {
 
 	entries, err := os.ReadDir(dir)
 	var archives []string
+	var maxTS int64
 	if err == nil {
 		for _, ent := range entries {
 			if ent.IsDir() {
 				continue
 			}
 			name := ent.Name()
-			if name != base && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ext) {
-				archives = append(archives, filepath.Join(dir, name))
+			if name == base || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ext) {
+				continue
 			}
+			mid := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ext)
+			if len(mid) != 20 {
+				continue
+			}
+			tsVal, parseErr := strconv.ParseInt(mid, 10, 64)
+			if parseErr != nil || tsVal < 0 {
+				continue
+			}
+			if tsVal > maxTS {
+				maxTS = tsVal
+			}
+			archives = append(archives, filepath.Join(dir, name))
 		}
 	}
 	sort.Strings(archives)
-	return append(archives, l.path)
+	return append(archives, l.path), maxTS
+}
+
+func rejectSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat audit path %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to follow symlinked audit log %q", path)
+	}
+	return nil
 }
 
 func computeRecordHash(entry Record) string {
