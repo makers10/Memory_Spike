@@ -19,6 +19,9 @@ func (e *inspectProcessExecutor) Execute(ctx context.Context, proposal ActionPro
 	if err != nil {
 		return "", err
 	}
+	if !proposal.TargetProcess.Matches(pm.Identity) {
+		return "", ErrPIDIdentityMismatch
+	}
 	val, _ := pm.Memory.PrimaryValue()
 	return fmt.Sprintf("verified PID %d (%s): %s=%d bytes, cpu=%.2f%%",
 		pm.Identity.PID, pm.Identity.Name, pm.Memory.PrimaryKind, val, pm.CPUPercent), nil

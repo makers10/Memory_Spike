@@ -270,6 +270,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		g.mu.Unlock()
 	}()
 
+	identityVerified := false
 	// Mandatory live PID + Name + StartTime revalidation before execution.
 	if g.cfg.RequirePIDAndStartTimeMatch {
 		if g.validator == nil {
@@ -299,9 +300,13 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 				ExecutedAt:       now,
 			}, ErrPIDIdentityMismatch
 		}
+		identityVerified = true
 	}
 
 	outSummary, execErr := exec.Execute(ctx, prop)
+	if errors.Is(execErr, ErrPIDIdentityMismatch) {
+		identityVerified = false
+	}
 	g.mu.Lock()
 	if execErr != nil {
 		entry.status = StatusFailed
@@ -327,7 +332,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 	return ExecutionResult{
 		ProposalID:       proposalID,
 		Status:           finalStatus,
-		IdentityVerified: true,
+		IdentityVerified: identityVerified,
 		OutputSummary:    outSummary,
 		ErrorMessage:     errMsg,
 		ExecutedAt:       now,

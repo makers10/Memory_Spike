@@ -404,3 +404,63 @@ func TestSafeGatewayConcurrentExecuteApprovedRunsOnce(t *testing.T) {
 		t.Fatalf("expected 1 success and 1 replay rejection, got successes=%d replays=%d", successes, replays)
 	}
 }
+
+type toctouProcessCollector struct {
+	calls  atomic.Int32
+	first  metrics.ProcessMetrics
+	second metrics.ProcessMetrics
+}
+
+func (c *toctouProcessCollector) CollectProcesses(_ context.Context) ([]metrics.ProcessMetrics, error) {
+	if c.calls.Add(1) == 1 {
+		return []metrics.ProcessMetrics{c.first}, nil
+	}
+	return []metrics.ProcessMetrics{c.second}, nil
+}
+
+func (c *toctouProcessCollector) CollectProcessByPID(_ context.Context, _ int32) (metrics.ProcessMetrics, error) {
+	if c.calls.Add(1) == 1 {
+		return c.first, nil
+	}
+	return c.second, nil
+}
+
+func TestInspectProcessExecutorRejectsPIDReuseTOCTOU(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 19, 12, 30, 0, 0, time.UTC)
+	clk := &fakeClock{now: t0}
+
+	orig := metrics.ProcessIdentity{PID: 515, PPID: 1, Name: "worker.exe", StartTime: t0.Add(-time.Hour), AppKey: "worker.exe"}
+	reused := orig
+	reused.Name = "unrelated.exe"
+	reused.StartTime = t0.Add(-2 * time.Second)
+
+	col := &toctouProcessCollector{
+		first:  metrics.ProcessMetrics{Identity: orig, Memory: metrics.ProcessMemoryMetrics{PrivateBytes: metrics.Uint64Ptr(64 * 1024 * 1024), PrimaryKind: metrics.MetricPrivateBytes}},
+		second: metrics.ProcessMetrics{Identity: reused, Memory: metrics.ProcessMemoryMetrics{PrivateBytes: metrics.Uint64Ptr(16 * 1024 * 1024), PrimaryKind: metrics.MetricPrivateBytes}},
+	}
+	cfg := config.DefaultConfig().Approval
+	cfg.ApprovalTTL = 5 * time.Minute
+	gw := approval.NewSafeGateway(cfg, process.NewLiveIdentityValidator(col), nil, approval.DefaultReadOnlyExecutors(col), clk.Now)
+
+	prop := approval.ActionProposal{
+		ProposalID:     "toctou-1",
+		IncidentID:     "inc-toctou",
+		ActionKind:     "inspect_diagnostics",
+		TargetProcess:  orig,
+		Summary:        "Inspect worker",
+		ExpectedImpact: "None",
+		PossibleRisks:  "None",
+		ReadOnly:       true,
+	}
+	if err := gw.Propose(ctx, prop); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if err := gw.Decide(ctx, approval.ApprovalDecision{ProposalID: "toctou-1", Status: approval.StatusApproved, ApprovedBy: "op"}); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	res, err := gw.ExecuteApproved(ctx, "toctou-1")
+	if !errors.Is(err, approval.ErrPIDIdentityMismatch) || res.IdentityVerified || res.Status != approval.StatusFailed {
+		t.Fatalf("expected ErrPIDIdentityMismatch with IdentityVerified=false, got res=%+v err=%v", res, err)
+	}
+}
