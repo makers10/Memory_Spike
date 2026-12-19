@@ -109,7 +109,11 @@ func (c *DefaultSnapshotCollector) CollectSnapshot(ctx context.Context) (metrics
 		warnings = append(warnings, fmt.Sprintf("self metric collection warning: %v", selfErr))
 	}
 
-	c.recordSuccess(start, dur)
+	if procErr != nil && !errors.Is(procErr, ErrNotImplemented) {
+		c.recordDegraded(start, dur, procErr)
+	} else {
+		c.recordSuccess(start, dur)
+	}
 	return metrics.MetricSnapshot{
 		CollectedAt:     start.UTC(),
 		CollectDuration: dur,
@@ -166,6 +170,16 @@ func (c *DefaultSnapshotCollector) recordSuccess(at time.Time, dur time.Duration
 	c.health.LastDuration = dur
 	c.health.ConsecutiveFails = 0
 	c.health.LastError = ""
+	c.mu.Unlock()
+}
+
+func (c *DefaultSnapshotCollector) recordDegraded(at time.Time, dur time.Duration, err error) {
+	c.mu.Lock()
+	c.health.Healthy = false
+	c.health.LastCollectAt = at.UTC()
+	c.health.LastDuration = dur
+	c.health.ConsecutiveFails++
+	c.health.LastError = err.Error()
 	c.mu.Unlock()
 }
 

@@ -36,6 +36,7 @@ type BoundedScheduler struct {
 	started bool
 	jobs    []*jobEntry
 	cancel  context.CancelFunc
+	done    chan struct{}
 	wg      sync.WaitGroup
 	sem     chan struct{}
 }
@@ -92,7 +93,9 @@ func (s *BoundedScheduler) Start(ctx context.Context) error {
 		return errors.New("scheduler already started")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.done = done
 	s.sem = make(chan struct{}, s.maxWorkers)
 	s.started = true
 	jobs := make([]*jobEntry, len(s.jobs))
@@ -106,6 +109,10 @@ func (s *BoundedScheduler) Start(ctx context.Context) error {
 		go s.runLoop(runCtx, j, trigger)
 		go s.runWorker(runCtx, j, trigger)
 	}
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
 	return nil
 }
 
@@ -117,22 +124,25 @@ func (s *BoundedScheduler) Stop(ctx context.Context) error {
 		return nil
 	}
 	cancel := s.cancel
+	done := s.done
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
+	if done == nil {
+		s.mu.Lock()
+		s.started = false
+		s.mu.Unlock()
+		return nil
+	}
 
 	select {
 	case <-done:
 		s.mu.Lock()
 		s.started = false
+		s.done = nil
 		s.mu.Unlock()
 		return nil
 	case <-ctx.Done():
@@ -169,10 +179,16 @@ func (s *BoundedScheduler) runLoop(ctx context.Context, j *jobEntry, trigger cha
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case trigger <- struct{}{}:
 			default:
@@ -188,10 +204,16 @@ func (s *BoundedScheduler) runLoop(ctx context.Context, j *jobEntry, trigger cha
 func (s *BoundedScheduler) runWorker(ctx context.Context, j *jobEntry, trigger <-chan struct{}) {
 	defer s.wg.Done()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-trigger:
+			if ctx.Err() != nil {
+				return
+			}
 			s.tryExecute(ctx, j)
 		}
 	}

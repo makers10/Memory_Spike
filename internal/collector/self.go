@@ -47,8 +47,12 @@ func (s *RuntimeSelfCollector) CollectSelf(ctx context.Context) (metrics.SelfMet
 
 	memBytes := ms.Sys
 	var cpuPct float64
+	var probeErr error
 	if s.probe != nil {
-		if rss, cpu, err := s.probe(ctx, s.pid); err == nil {
+		rss, cpu, err := s.probe(ctx, s.pid)
+		if err != nil {
+			probeErr = err
+		} else {
 			if rss > 0 {
 				memBytes = rss
 			}
@@ -74,7 +78,7 @@ func (s *RuntimeSelfCollector) CollectSelf(ctx context.Context) (metrics.SelfMet
 		DBWriteLatency:      dbLat,
 		CollectorErrorCount: s.collectorErrors.Load(),
 		StorageErrorCount:   s.storageErrors.Load(),
-	}, nil
+	}, probeErr
 }
 
 // RecordSamplingLatency updates the latest snapshot sampling duration.

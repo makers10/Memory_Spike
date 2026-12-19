@@ -3,6 +3,7 @@ package sysprobe
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -63,13 +64,12 @@ func (p *ProcessProbe) CollectProcesses(ctx context.Context) ([]metrics.ProcessM
 		if proc.Pid <= 0 {
 			continue
 		}
-		seen[proc.Pid] = struct{}{}
-
-		pm, ok, readErr := p.readProcess(ctx, proc, now)
+		pm, ok, readErr := p.readProcess(ctx, proc, now, true)
 		if readErr != nil || !ok {
 			// Single-process access denial or mid-scan exit must not abort the entire snapshot.
 			continue
 		}
+		seen[proc.Pid] = struct{}{}
 		out = append(out, pm)
 	}
 
@@ -98,7 +98,7 @@ func (p *ProcessProbe) CollectProcessByPID(ctx context.Context, pid int32) (metr
 	if err != nil {
 		return metrics.ProcessMetrics{}, fmt.Errorf("open process %d: %w", pid, err)
 	}
-	pm, ok, err := p.readProcess(ctx, proc, time.Now().UTC())
+	pm, ok, err := p.readProcess(ctx, proc, time.Now().UTC(), false)
 	if err != nil {
 		return metrics.ProcessMetrics{}, err
 	}
@@ -108,7 +108,7 @@ func (p *ProcessProbe) CollectProcessByPID(ctx context.Context, pid int32) (metr
 	return pm, nil
 }
 
-func (p *ProcessProbe) readProcess(ctx context.Context, proc *gproc.Process, now time.Time) (metrics.ProcessMetrics, bool, error) {
+func (p *ProcessProbe) readProcess(ctx context.Context, proc *gproc.Process, now time.Time, recordHistory bool) (metrics.ProcessMetrics, bool, error) {
 	name, err := p.mappers.NameMapper(ctx, proc)
 	if err != nil || name == "" {
 		return metrics.ProcessMetrics{}, false, err
@@ -133,7 +133,10 @@ func (p *ProcessProbe) readProcess(ctx context.Context, proc *gproc.Process, now
 		return metrics.ProcessMetrics{}, false, err
 	}
 
-	cpuPct := p.computeCPUPercent(ctx, proc, startTime, now)
+	var cpuPct float64
+	if recordHistory {
+		cpuPct = p.computeCPUPercent(ctx, proc, startTime, now)
+	}
 
 	id := metrics.ProcessIdentity{
 		PID:       proc.Pid,
@@ -155,6 +158,9 @@ func (p *ProcessProbe) computeCPUPercent(ctx context.Context, proc *gproc.Proces
 		return 0
 	}
 	totalSec := times.User + times.System
+	if math.IsNaN(totalSec) || math.IsInf(totalSec, 0) || totalSec < 0 {
+		return 0
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -166,7 +172,11 @@ func (p *ProcessProbe) computeCPUPercent(ctx context.Context, proc *gproc.Proces
 		sampledAt:    now,
 	}
 
-	if !exists || !prev.startTime.Equal(startTime) {
+	if !exists {
+		return 0
+	}
+	diff := startTime.Sub(prev.startTime)
+	if diff < -time.Second || diff > time.Second {
 		return 0
 	}
 	wallSec := now.Sub(prev.sampledAt).Seconds()
@@ -177,12 +187,5 @@ func (p *ProcessProbe) computeCPUPercent(ctx context.Context, proc *gproc.Proces
 	if numCPU < 1 {
 		numCPU = 1
 	}
-	pct := ((totalSec - prev.totalSeconds) / (wallSec * numCPU)) * 100.0
-	if pct < 0 {
-		return 0
-	}
-	if pct > 100 {
-		return 100
-	}
-	return pct
+	return sanitizePercent(((totalSec - prev.totalSeconds) / (wallSec * numCPU)) * 100.0)
 }

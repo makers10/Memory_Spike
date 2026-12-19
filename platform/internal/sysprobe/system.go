@@ -5,6 +5,7 @@ package sysprobe
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -96,10 +97,12 @@ func (p *SystemProbe) CollectSystem(ctx context.Context) (metrics.SystemResource
 		cached += vm.Buffers
 	}
 
-	pressurePct := vm.UsedPercent
+	pressurePct := sanitizePercent(vm.UsedPercent)
 	if pressurePct == 0 && vm.Total > 0 && vm.Available <= vm.Total {
-		pressurePct = float64(vm.Total-vm.Available) / float64(vm.Total) * 100.0
+		pressurePct = sanitizePercent(float64(vm.Total-vm.Available) / float64(vm.Total) * 100.0)
 	}
+	cpuPct = sanitizePercent(cpuPct)
+	diskPct := sanitizePercent(du.UsedPercent)
 
 	p.recordSuccess(start)
 	return metrics.SystemResourceMetrics{
@@ -118,7 +121,7 @@ func (p *SystemProbe) CollectSystem(ctx context.Context) (metrics.SystemResource
 		CPUUsagePercent:  cpuPct,
 		DiskTotalBytes:   du.Total,
 		DiskUsedBytes:    du.Used,
-		DiskUsagePercent: du.UsedPercent,
+		DiskUsagePercent: diskPct,
 	}, nil
 }
 
@@ -134,10 +137,23 @@ func (p *SystemProbe) sampleSwap(ctx context.Context) (total, used, free uint64,
 		return 0, 0, 0, swapErr
 	}
 	for _, d := range devs {
-		used += d.UsedBytes
-		free += d.FreeBytes
+		if math.MaxUint64-used < d.UsedBytes {
+			used = math.MaxUint64
+		} else {
+			used += d.UsedBytes
+		}
+		if math.MaxUint64-free < d.FreeBytes {
+			free = math.MaxUint64
+		} else {
+			free += d.FreeBytes
+		}
 	}
-	return used + free, used, free, nil
+	if math.MaxUint64-used < free {
+		total = math.MaxUint64
+	} else {
+		total = used + free
+	}
+	return total, used, free, nil
 }
 
 func (p *SystemProbe) sampleCPU(ctx context.Context) (float64, error) {
@@ -184,19 +200,45 @@ func (p *SystemProbe) recordFailure(at time.Time, err error) {
 	p.mu.Unlock()
 }
 
+var (
+	selfProbeMu   sync.Mutex
+	selfProbePID  int32
+	selfProbeProc *gproc.Process
+)
+
+func sanitizePercent(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
 // SelfProcessProbe reads OS RSS/WorkingSet and CPU% for MemGuard's own PID.
+// The process handle is cached across calls so PercentWithContext(ctx, 0)
+// reports an actual interval CPU% delta instead of always returning 0.
 func SelfProcessProbe(ctx context.Context, pid int32) (uint64, float64, error) {
-	proc, err := gproc.NewProcessWithContext(ctx, pid)
+	selfProbeMu.Lock()
+	defer selfProbeMu.Unlock()
+
+	if selfProbeProc == nil || selfProbePID != pid {
+		proc, err := gproc.NewProcessWithContext(ctx, pid)
+		if err != nil {
+			return 0, 0, err
+		}
+		selfProbeProc = proc
+		selfProbePID = pid
+	}
+	mi, err := selfProbeProc.MemoryInfoWithContext(ctx)
 	if err != nil {
+		selfProbeProc = nil
 		return 0, 0, err
 	}
-	mi, err := proc.MemoryInfoWithContext(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	cpuPct, err := proc.PercentWithContext(ctx, 0)
+	cpuPct, err := selfProbeProc.PercentWithContext(ctx, 0)
 	if err != nil {
 		return mi.RSS, 0, nil
 	}
-	return mi.RSS, cpuPct, nil
+	return mi.RSS, sanitizePercent(cpuPct), nil
 }
