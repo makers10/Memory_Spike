@@ -33,8 +33,10 @@ type sampleWindow struct {
 	priorCount    int
 	priorDuration time.Duration
 	hasPersisted  bool
+	priorSnapshot Baseline
 	values        []uint64
 	dirty         bool
+	version       uint64
 	cached        Baseline
 }
 
@@ -45,8 +47,9 @@ type StatisticalLearner struct {
 	store      Store
 	maxReserve int
 
-	mu      sync.Mutex
-	windows map[bucketKey]*sampleWindow
+	mu       sync.Mutex
+	windows  map[bucketKey]*sampleWindow
+	resetGen uint64
 }
 
 // NewStatisticalLearner constructs a historical baseline learner.
@@ -162,27 +165,39 @@ func (l *StatisticalLearner) Flush(ctx context.Context) error {
 		return nil
 	}
 
+	type pendingItem struct {
+		key     bucketKey
+		version uint64
+		base    Baseline
+	}
 	l.mu.Lock()
-	var toPersist []Baseline
-	var keys []bucketKey
+	gen := l.resetGen
+	var pending []pendingItem
 	for k, w := range l.windows {
 		if w.dirty {
-			toPersist = append(toPersist, w.cached)
-			keys = append(keys, k)
+			pending = append(pending, pendingItem{key: k, version: w.version, base: w.cached})
 		}
 	}
 	l.mu.Unlock()
 
-	for i, b := range toPersist {
+	for _, item := range pending {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := l.store.UpsertBaseline(ctx, b); err != nil {
+		l.mu.Lock()
+		if l.resetGen != gen {
+			l.mu.Unlock()
+			return nil
+		}
+		l.mu.Unlock()
+		if err := l.store.UpsertBaseline(ctx, item.base); err != nil {
 			return err
 		}
 		l.mu.Lock()
-		if w, exists := l.windows[keys[i]]; exists {
-			w.dirty = false
+		if l.resetGen == gen {
+			if w, exists := l.windows[item.key]; exists && w.version == item.version {
+				w.dirty = false
+			}
 		}
 		l.mu.Unlock()
 	}
@@ -193,6 +208,7 @@ func (l *StatisticalLearner) Flush(ctx context.Context) error {
 func (l *StatisticalLearner) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.resetGen++
 	l.windows = make(map[bucketKey]*sampleWindow)
 }
 
@@ -226,11 +242,13 @@ func (l *StatisticalLearner) recordLocked(k bucketKey, val uint64, ts time.Time,
 			w.priorCount = seeded.SampleCount
 			w.priorDuration = seeded.ObservationDuration
 			w.hasPersisted = true
+			w.priorSnapshot = *seeded
 			w.cached = *seeded
 		}
 		l.windows[k] = w
 	}
-	if ts.Before(w.firstAt) {
+	// Guard against large NTP backward clock jumps fabricating observation duration.
+	if ts.Before(w.firstAt) && w.firstAt.Sub(ts) <= 24*time.Hour {
 		w.firstAt = ts
 	}
 	if ts.After(w.lastAt) {
@@ -239,7 +257,9 @@ func (l *StatisticalLearner) recordLocked(k bucketKey, val uint64, ts time.Time,
 	w.totalSeen++
 	w.values = append(w.values, val)
 	if len(w.values) > l.maxReserve {
-		w.values = w.values[len(w.values)-l.maxReserve:]
+		drop := len(w.values) - l.maxReserve
+		copy(w.values, w.values[drop:])
+		w.values = w.values[:l.maxReserve]
 	}
 
 	// Preserve richer persisted distribution until enough new post-restart samples accumulate.
@@ -248,6 +268,7 @@ func (l *StatisticalLearner) recordLocked(k bucketKey, val uint64, ts time.Time,
 	}
 
 	w.cached = l.computeBaseline(k, w)
+	w.version++
 	w.dirty = true
 }
 
@@ -289,6 +310,33 @@ func (l *StatisticalLearner) computeBaseline(k bucketKey, w *sampleWindow) Basel
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 
 	mean, std := computeMeanStd(sorted)
+	med := percentile(sorted, 50)
+	p75 := percentile(sorted, 75)
+	p90 := percentile(sorted, 90)
+	p95 := percentile(sorted, 95)
+	p99 := percentile(sorted, 99)
+
+	// Blend persisted high-sample stats with post-restart window so a short spike
+	// cannot immediately overwrite a richer historical baseline.
+	if w.hasPersisted && w.priorCount > len(w.values) && w.priorSnapshot.SampleCount > 0 {
+		pw := float64(w.priorCount)
+		if pw > float64(l.maxReserve) {
+			pw = float64(l.maxReserve)
+		}
+		nw := float64(len(w.values))
+		denom := pw + nw
+		blendU64 := func(oldV, newV uint64) uint64 {
+			return uint64((float64(oldV)*pw + float64(newV)*nw) / denom)
+		}
+		med = blendU64(w.priorSnapshot.MedianBytes, med)
+		p75 = blendU64(w.priorSnapshot.P75Bytes, p75)
+		p90 = blendU64(w.priorSnapshot.P90Bytes, p90)
+		p95 = blendU64(w.priorSnapshot.P95Bytes, p95)
+		p99 = blendU64(w.priorSnapshot.P99Bytes, p99)
+		mean = (w.priorSnapshot.MeanBytes*pw + mean*nw) / denom
+		std = (w.priorSnapshot.StdDevBytes*pw + std*nw) / denom
+	}
+
 	score, level := l.scoreConfidence(totalSamples, obsDur)
 
 	var hourPtr *int
@@ -302,11 +350,11 @@ func (l *StatisticalLearner) computeBaseline(k bucketKey, w *sampleWindow) Basel
 		MetricKind:          k.metricKind,
 		SampleCount:         totalSamples,
 		ObservationDuration: obsDur,
-		MedianBytes:         percentile(sorted, 50),
-		P75Bytes:            percentile(sorted, 75),
-		P90Bytes:            percentile(sorted, 90),
-		P95Bytes:            percentile(sorted, 95),
-		P99Bytes:            percentile(sorted, 99),
+		MedianBytes:         med,
+		P75Bytes:            p75,
+		P90Bytes:            p90,
+		P95Bytes:            p95,
+		P99Bytes:            p99,
 		MeanBytes:           mean,
 		StdDevBytes:         std,
 		ConfidenceScore:     score,
@@ -317,9 +365,12 @@ func (l *StatisticalLearner) computeBaseline(k bucketKey, w *sampleWindow) Basel
 }
 
 func (l *StatisticalLearner) scoreConfidence(samples int, obsDur time.Duration) (float64, ConfidenceLevel) {
-	sampleFrac := float64(samples) / float64(l.cfg.HighConfidenceSamples)
-	if sampleFrac > 1 {
-		sampleFrac = 1
+	sampleFrac := 0.0
+	if l.cfg.HighConfidenceSamples > 0 {
+		sampleFrac = float64(samples) / float64(l.cfg.HighConfidenceSamples)
+		if sampleFrac > 1 {
+			sampleFrac = 1
+		}
 	}
 	durFrac := 0.0
 	if l.cfg.HighConfidenceDuration > 0 {

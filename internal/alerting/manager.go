@@ -72,6 +72,10 @@ func (m *LifecycleManager) Process(
 
 	m.mu.Lock()
 	existing, exists := m.byDedupe[key]
+	if exists && !existing.Signal.Process.Matches(signal.Process) {
+		exists = false
+		existing = nil
+	}
 
 	if signal.Recovered {
 		if !exists || existing.State != AlertActive {
@@ -97,11 +101,16 @@ func (m *LifecycleManager) Process(
 	}
 
 	if exists && existing.State == AlertActive {
-		escalated := classRank(signal.Classification) > classRank(existing.Signal.Classification)
+		prevClass := existing.Signal.Classification
+		escalated := classRank(signal.Classification) > classRank(prevClass)
 		cooldownElapsed := !now.Before(existing.CooldownUntil)
 		if !escalated && !cooldownElapsed {
 			existing.LastUpdatedAt = now
 			existing.Signal = signal
+			// Preserve highest observed severity class during cooldown window.
+			if classRank(prevClass) > classRank(existing.Signal.Classification) {
+				existing.Signal.Classification = prevClass
+			}
 			snap := *existing
 			m.mu.Unlock()
 			return snap, false, nil
@@ -156,6 +165,10 @@ func (m *LifecycleManager) Dismiss(ctx context.Context, alertID string, reason s
 		m.mu.Unlock()
 		return fmt.Errorf("alert %q not found", alertID)
 	}
+	prevState := a.State
+	prevReason := a.DismissReason
+	prevUpdated := a.LastUpdatedAt
+	prevCooldown := a.CooldownUntil
 	a.State = AlertDismissed
 	a.DismissReason = reason
 	a.LastUpdatedAt = now
@@ -167,6 +180,14 @@ func (m *LifecycleManager) Dismiss(ctx context.Context, alertID string, reason s
 
 	if m.opts.OnDismiss != nil && incidentID != "" {
 		if err := m.opts.OnDismiss(ctx, incidentID, reason, now); err != nil {
+			m.mu.Lock()
+			if cur, stillExists := m.byID[alertID]; stillExists && cur == a {
+				a.State = prevState
+				a.DismissReason = prevReason
+				a.LastUpdatedAt = prevUpdated
+				a.CooldownUntil = prevCooldown
+			}
+			m.mu.Unlock()
 			return err
 		}
 	}
@@ -232,7 +253,7 @@ func (m *LifecycleManager) dispatch(ctx context.Context, a Alert) {
 }
 
 func dedupeKey(id metrics.ProcessIdentity) string {
-	return fmt.Sprintf("%d:%s:%d", id.PID, id.Name, id.StartTime.UTC().UnixNano())
+	return fmt.Sprintf("%d:%s", id.PID, id.Name)
 }
 
 func classRank(c detection.Classification) int {
