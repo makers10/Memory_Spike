@@ -1,8 +1,10 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,6 +123,131 @@ func TestConfigValidationRejectsUnsafeStates(t *testing.T) {
 				c.Observability.MaxSelfCPUPercent = 75
 			},
 		},
+		{
+			name: "NaN EWMA alpha",
+			mutate: func(c *Config) {
+				c.Detection.EWMAAlpha = math.NaN()
+			},
+		},
+		{
+			name: "Inf process spike z-score",
+			mutate: func(c *Config) {
+				c.Detection.ProcessSpikeZScore = math.Inf(1)
+			},
+		},
+		{
+			name: "zero sustained high duration",
+			mutate: func(c *Config) {
+				c.Detection.SustainedHighDuration = 0
+			},
+		},
+		{
+			name: "excessive retention days",
+			mutate: func(c *Config) {
+				c.Storage.RetentionDays = 3651
+			},
+		},
+		{
+			name: "excessive max database size",
+			mutate: func(c *Config) {
+				c.Storage.MaxDatabaseSizeMB = 1048577
+			},
+		},
+		{
+			name: "excessive max self memory",
+			mutate: func(c *Config) {
+				c.Observability.MaxSelfMemoryMB = 1048577
+			},
+		},
+		{
+			name: "sqlite file URI prefix rejected",
+			mutate: func(c *Config) {
+				c.Storage.DatabasePath = "file:memguard.db?mode=rwc"
+			},
+		},
+		{
+			name: "database path equals audit log path",
+			mutate: func(c *Config) {
+				c.Storage.DatabasePath = "./data/same.file"
+				c.Approval.AuditLogPath = "./data/same.file"
+			},
+		},
+		{
+			name: "cloud AI enabled without endpoint",
+			mutate: func(c *Config) {
+				c.Privacy.LocalOnly = false
+				c.Privacy.CloudAIEnabled = true
+				c.Privacy.CloudAIProvider = "openai"
+				c.Privacy.CloudAIEndpoint = ""
+			},
+		},
+		{
+			name: "cloud AI endpoint with userinfo credentials",
+			mutate: func(c *Config) {
+				c.Privacy.LocalOnly = false
+				c.Privacy.CloudAIEnabled = true
+				c.Privacy.CloudAIProvider = "openai"
+				c.Privacy.CloudAIEndpoint = "https://user:pass@api.example.com/v1/chat"
+			},
+		},
+		{
+			name: "cloud AI endpoint with query string",
+			mutate: func(c *Config) {
+				c.Privacy.LocalOnly = false
+				c.Privacy.CloudAIEnabled = true
+				c.Privacy.CloudAIProvider = "openai"
+				c.Privacy.CloudAIEndpoint = "https://api.example.com/v1/chat?key=leak"
+			},
+		},
+		{
+			name: "non-loopback API listen address rejected without TLS",
+			mutate: func(c *Config) {
+				c.API.ListenAddress = "0.0.0.0:8787"
+				c.API.RequireAuthToken = true
+			},
+		},
+		{
+			name: "API port out of range",
+			mutate: func(c *Config) {
+				c.API.ListenAddress = "127.0.0.1:70000"
+			},
+		},
+		{
+			name: "short explicit API auth token",
+			mutate: func(c *Config) {
+				c.API.AuthToken = "too-short"
+			},
+		},
+		{
+			name: "invalid logging level",
+			mutate: func(c *Config) {
+				c.Logging.Level = "verbose"
+			},
+		},
+		{
+			name: "invalid logging format",
+			mutate: func(c *Config) {
+				c.Logging.Format = "yaml"
+			},
+		},
+		{
+			name: "baseline high confidence duration shorter than min observation",
+			mutate: func(c *Config) {
+				c.Baseline.HighConfidenceDuration = 30 * time.Minute
+			},
+		},
+		{
+			name: "baseline invalid percentile",
+			mutate: func(c *Config) {
+				c.Baseline.Percentiles = []int{50, 100}
+			},
+		},
+		{
+			name: "baseline invalid time bucket minutes",
+			mutate: func(c *Config) {
+				c.Baseline.TimeBucketMinutes = 0
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -142,6 +269,22 @@ func TestLoadFromFileRejectsUnknownFields(t *testing.T) {
 	}
 	if _, err := LoadFromFile(badPath); err == nil {
 		t.Fatalf("expected LoadFromFile to reject unknown fields")
+	}
+
+	trailingPath := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingPath, []byte(`{"agent":{"exclude_self":true}} {"extra":1}`), 0o600); err != nil {
+		t.Fatalf("write trailing config: %v", err)
+	}
+	if _, err := LoadFromFile(trailingPath); err == nil {
+		t.Fatalf("expected LoadFromFile to reject trailing JSON data")
+	}
+
+	bigPath := filepath.Join(dir, "big.json")
+	if err := os.WriteFile(bigPath, []byte(`{"agent":{"node_name":"`+strings.Repeat("a", maxConfigFileBytes)+`"}}`), 0o600); err != nil {
+		t.Fatalf("write oversized config: %v", err)
+	}
+	if _, err := LoadFromFile(bigPath); err == nil {
+		t.Fatalf("expected LoadFromFile to reject oversized config file")
 	}
 }
 

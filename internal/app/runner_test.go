@@ -200,7 +200,7 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 	cfg.Approval.AuditLogPath = filepath.Join(dir, "wipe-audit.jsonl")
 	cfg.API.ListenAddress = addr
 	cfg.API.ReadOnly = false
-	cfg.API.AuthToken = "test-wipe-token"
+	cfg.API.AuthToken = "test-wipe-token-01"
 
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 	observed := false
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/snapshot", nil)
-		req.Header.Set("Authorization", "Bearer test-wipe-token")
+		req.Header.Set("Authorization", "Bearer test-wipe-token-01")
 		resp, reqErr := client.Do(req)
 		if reqErr == nil {
 			var buf bytes.Buffer
@@ -263,7 +263,7 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 	}
 
 	delReq, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/v1/history/delete", strings.NewReader(`{"confirm":true,"actor":"sec-admin"}`))
-	delReq.Header.Set("Authorization", "Bearer test-wipe-token")
+	delReq.Header.Set("Authorization", "Bearer test-wipe-token-01")
 	delReq.Header.Set("Content-Type", "application/json")
 	delResp, err := client.Do(delReq)
 	if err != nil {

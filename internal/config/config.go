@@ -8,12 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const maxConfigFileBytes = 1 << 20 // 1 MiB
 
 // OperationMode defines the system's operational safety posture.
 type OperationMode string
@@ -205,14 +212,25 @@ func DefaultConfig() Config {
 // LoadFromFile reads a JSON configuration file on top of safe defaults and validates it.
 func LoadFromFile(path string) (Config, error) {
 	cfg := DefaultConfig()
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+	if len(data) > maxConfigFileBytes {
+		return Config{}, fmt.Errorf("config %q exceeds max size of %d bytes", path, maxConfigFileBytes)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return Config{}, fmt.Errorf("parse config %q: trailing data after JSON object", path)
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("validate config %q: %w", path, err)
@@ -225,42 +243,48 @@ func (c Config) Validate() error {
 	if c.Agent.SamplingInterval < time.Second || c.Agent.SamplingInterval > 5*time.Minute {
 		return errors.New("agent.sampling_interval must be between 1s and 5m")
 	}
-	if c.Agent.SelfMonitorInterval < time.Second {
-		return errors.New("agent.self_monitor_interval must be >= 1s")
+	if c.Agent.SelfMonitorInterval < time.Second || c.Agent.SelfMonitorInterval > time.Hour {
+		return errors.New("agent.self_monitor_interval must be between 1s and 1h")
 	}
 	if c.Agent.MaxConcurrentWorkers < 1 || c.Agent.MaxConcurrentWorkers > 32 {
 		return errors.New("agent.max_concurrent_workers must be between 1 and 32")
 	}
-	if c.Agent.ShutdownTimeout <= 0 {
-		return errors.New("agent.shutdown_timeout must be > 0")
+	if c.Agent.ShutdownTimeout <= 0 || c.Agent.ShutdownTimeout > 5*time.Minute {
+		return errors.New("agent.shutdown_timeout must be in (0, 5m]")
 	}
 	if !c.Agent.ExcludeSelf {
 		return errors.New("agent.exclude_self must remain true to prevent recursive self-incidents")
 	}
 
-	if c.Detection.MovingAverageWindow < 2 {
-		return errors.New("detection.moving_average_window must be >= 2")
+	if c.Detection.MovingAverageWindow < 2 || c.Detection.MovingAverageWindow > 10000 {
+		return errors.New("detection.moving_average_window must be between 2 and 10000")
 	}
-	if c.Detection.EWMAAlpha <= 0 || c.Detection.EWMAAlpha >= 1 {
-		return errors.New("detection.ewma_alpha must be in (0, 1)")
+	if !isFinite(c.Detection.EWMAAlpha) || c.Detection.EWMAAlpha <= 0 || c.Detection.EWMAAlpha >= 1 {
+		return errors.New("detection.ewma_alpha must be finite and in (0, 1)")
 	}
-	if c.Detection.ConsecutiveSamplesRequired < 2 {
-		return errors.New("detection.consecutive_samples_required must be >= 2 for false-positive protection")
+	if c.Detection.ConsecutiveSamplesRequired < 2 || c.Detection.ConsecutiveSamplesRequired > 1000 {
+		return errors.New("detection.consecutive_samples_required must be between 2 and 1000 for false-positive protection")
 	}
-	if c.Detection.HysteresisPercent < 0 || c.Detection.HysteresisPercent >= 100 {
-		return errors.New("detection.hysteresis_percent must be in [0, 100)")
+	if !isFinite(c.Detection.HysteresisPercent) || c.Detection.HysteresisPercent < 0 || c.Detection.HysteresisPercent >= 100 {
+		return errors.New("detection.hysteresis_percent must be finite and in [0, 100)")
 	}
 	if c.Detection.AlertCooldown <= 0 {
 		return errors.New("detection.alert_cooldown must be > 0")
 	}
-	if c.Detection.RecoverySamplesRequired < 1 {
-		return errors.New("detection.recovery_samples_required must be >= 1")
+	if c.Detection.RecoverySamplesRequired < 1 || c.Detection.RecoverySamplesRequired > 1000 {
+		return errors.New("detection.recovery_samples_required must be between 1 and 1000")
 	}
-	if c.Detection.SystemPressureThresholdPct <= 0 || c.Detection.SystemPressureThresholdPct > 100 {
-		return errors.New("detection.system_pressure_threshold_pct must be in (0, 100]")
+	if c.Detection.SustainedHighDuration <= 0 {
+		return errors.New("detection.sustained_high_duration must be > 0")
 	}
-	if c.Detection.MaxTrackedProcesses < 10 {
-		return errors.New("detection.max_tracked_processes must be >= 10")
+	if !isFinite(c.Detection.SystemPressureThresholdPct) || c.Detection.SystemPressureThresholdPct <= 0 || c.Detection.SystemPressureThresholdPct > 100 {
+		return errors.New("detection.system_pressure_threshold_pct must be finite and in (0, 100]")
+	}
+	if !isFinite(c.Detection.ProcessSpikeZScore) || c.Detection.ProcessSpikeZScore <= 0 || c.Detection.ProcessSpikeZScore > 50 {
+		return errors.New("detection.process_spike_z_score must be finite and in (0, 50]")
+	}
+	if c.Detection.MaxTrackedProcesses < 10 || c.Detection.MaxTrackedProcesses > 100000 {
+		return errors.New("detection.max_tracked_processes must be between 10 and 100000")
 	}
 
 	if c.Baseline.MinSampleCount < 10 {
@@ -272,27 +296,46 @@ func (c Config) Validate() error {
 	if c.Baseline.HighConfidenceSamples < c.Baseline.MinSampleCount {
 		return errors.New("baseline.high_confidence_samples must be >= min_sample_count")
 	}
-	if c.Baseline.ConfidenceThresholdLow <= 0 || c.Baseline.ConfidenceThresholdLow >= c.Baseline.ConfidenceThresholdHigh || c.Baseline.ConfidenceThresholdHigh > 1 {
-		return errors.New("baseline confidence thresholds must satisfy 0 < low < high <= 1")
+	if c.Baseline.HighConfidenceDuration < c.Baseline.MinObservationDuration {
+		return errors.New("baseline.high_confidence_duration must be >= min_observation_duration")
+	}
+	if c.Baseline.TimeBucketMinutes < 1 || c.Baseline.TimeBucketMinutes > 1440 {
+		return errors.New("baseline.time_bucket_minutes must be between 1 and 1440")
+	}
+	if len(c.Baseline.Percentiles) == 0 {
+		return errors.New("baseline.percentiles must be non-empty")
+	}
+	for _, p := range c.Baseline.Percentiles {
+		if p < 1 || p > 99 {
+			return fmt.Errorf("baseline.percentiles value %d must be between 1 and 99", p)
+		}
+	}
+	if !isFinite(c.Baseline.ConfidenceThresholdLow) || !isFinite(c.Baseline.ConfidenceThresholdHigh) ||
+		c.Baseline.ConfidenceThresholdLow <= 0 || c.Baseline.ConfidenceThresholdLow >= c.Baseline.ConfidenceThresholdHigh || c.Baseline.ConfidenceThresholdHigh > 1 {
+		return errors.New("baseline confidence thresholds must be finite and satisfy 0 < low < high <= 1")
 	}
 
 	if c.Storage.Driver != "sqlite" {
 		return fmt.Errorf("storage.driver %q unsupported; must be sqlite", c.Storage.Driver)
 	}
-	if c.Storage.DatabasePath == "" {
+	dbPath := strings.TrimSpace(c.Storage.DatabasePath)
+	if dbPath == "" {
 		return errors.New("storage.database_path must be non-empty")
+	}
+	if strings.HasPrefix(strings.ToLower(dbPath), "file:") && dbPath != "file::memory:" {
+		return errors.New("storage.database_path must not use file: URI prefixes")
 	}
 	if c.Storage.BatchSize < 1 || c.Storage.BatchSize > 10000 {
 		return errors.New("storage.batch_size must be between 1 and 10000")
 	}
-	if c.Storage.FlushInterval <= 0 {
-		return errors.New("storage.flush_interval must be > 0")
+	if c.Storage.FlushInterval <= 0 || c.Storage.FlushInterval > 10*time.Minute {
+		return errors.New("storage.flush_interval must be in (0, 10m]")
 	}
-	if c.Storage.RetentionDays < 1 {
-		return errors.New("storage.retention_days must be >= 1")
+	if c.Storage.RetentionDays < 1 || c.Storage.RetentionDays > 3650 {
+		return errors.New("storage.retention_days must be between 1 and 3650")
 	}
-	if c.Storage.MaxDatabaseSizeMB < 16 {
-		return errors.New("storage.max_database_size_mb must be >= 16")
+	if c.Storage.MaxDatabaseSizeMB < 16 || c.Storage.MaxDatabaseSizeMB > 1048576 {
+		return errors.New("storage.max_database_size_mb must be between 16 and 1048576")
 	}
 
 	if c.Privacy.LocalOnly && c.Privacy.TelemetryEnabled {
@@ -301,16 +344,25 @@ func (c Config) Validate() error {
 	if c.Privacy.LocalOnly && c.Privacy.CloudAIEnabled {
 		return errors.New("privacy.cloud_ai_enabled requires privacy.local_only=false explicit opt-in")
 	}
-	if c.Privacy.CloudAIEnabled && c.Privacy.CloudAIProvider == "" {
+	if c.Privacy.CloudAIEnabled && strings.TrimSpace(c.Privacy.CloudAIProvider) == "" {
 		return errors.New("privacy.cloud_ai_provider must be set when cloud_ai_enabled is true")
+	}
+	if c.Privacy.CloudAIEnabled && strings.TrimSpace(c.Privacy.CloudAIEndpoint) == "" {
+		return errors.New("privacy.cloud_ai_endpoint must be set when cloud_ai_enabled is true")
 	}
 	if c.Privacy.CloudAITimeout < 0 || c.Privacy.CloudAITimeout > 60*time.Second {
 		return errors.New("privacy.cloud_ai_timeout must be between 0s and 60s")
 	}
-	if c.Privacy.CloudAIEnabled && c.Privacy.CloudAIEndpoint != "" {
+	if c.Privacy.CloudAIEnabled {
 		u, err := url.Parse(strings.TrimSpace(c.Privacy.CloudAIEndpoint))
 		if err != nil || u.Scheme == "" || u.Hostname() == "" {
 			return errors.New("privacy.cloud_ai_endpoint must be a valid URL")
+		}
+		if u.User != nil {
+			return errors.New("privacy.cloud_ai_endpoint must not contain embedded credentials")
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("privacy.cloud_ai_endpoint must not contain query parameters or fragments")
 		}
 		switch strings.ToLower(u.Scheme) {
 		case "https":
@@ -336,37 +388,66 @@ func (c Config) Validate() error {
 	if !c.Approval.RequirePIDAndStartTimeMatch {
 		return errors.New("approval.require_pid_and_start_time_match must be true to prevent PID reuse")
 	}
-	if c.Approval.AuditLogPath == "" {
+	auditPath := strings.TrimSpace(c.Approval.AuditLogPath)
+	if auditPath == "" {
 		return errors.New("approval.audit_log_path must be non-empty")
+	}
+	if dbPath != ":memory:" && dbPath != "file::memory:" && strings.EqualFold(filepath.Clean(dbPath), filepath.Clean(auditPath)) {
+		return errors.New("approval.audit_log_path must not equal storage.database_path")
 	}
 
 	if c.API.Enabled {
-		host, _, err := net.SplitHostPort(c.API.ListenAddress)
+		host, portStr, err := net.SplitHostPort(c.API.ListenAddress)
 		if err != nil {
 			return fmt.Errorf("api.listen_address invalid: %w", err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 0 || port > 65535 {
+			return fmt.Errorf("api.listen_address port %q must be between 0 and 65535", portStr)
 		}
 		if !c.API.RequireAuthToken && !isLoopbackHost(host) {
 			return errors.New("api.require_auth_token must be true for non-loopback listen addresses")
 		}
+		if !isLoopbackHost(host) {
+			return errors.New("api.listen_address must be a loopback host while TLS is not configured")
+		}
 		if !c.API.ReadOnly && !c.API.RequireAuthToken {
 			return errors.New("api.require_auth_token must be true when api.read_only is false")
 		}
+		if c.API.AuthToken != "" && len(strings.TrimSpace(c.API.AuthToken)) < 16 {
+			return errors.New("api.auth_token must be at least 16 characters when explicitly set")
+		}
 	}
 
-	if c.Observability.MaxSelfMemoryMB < 32 {
-		return errors.New("observability.max_self_memory_mb must be >= 32")
+	switch strings.ToLower(strings.TrimSpace(c.Logging.Level)) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("logging.level %q must be one of debug, info, warn, error", c.Logging.Level)
 	}
-	if c.Observability.MaxSelfCPUPercent <= 0 || c.Observability.MaxSelfCPUPercent > 50 {
-		return errors.New("observability.max_self_cpu_percent must be in (0, 50]")
+	switch strings.ToLower(strings.TrimSpace(c.Logging.Format)) {
+	case "json", "text":
+	default:
+		return fmt.Errorf("logging.format %q must be json or text", c.Logging.Format)
+	}
+
+	if c.Observability.MaxSelfMemoryMB < 32 || c.Observability.MaxSelfMemoryMB > 1048576 {
+		return errors.New("observability.max_self_memory_mb must be between 32 and 1048576")
+	}
+	if !isFinite(c.Observability.MaxSelfCPUPercent) || c.Observability.MaxSelfCPUPercent <= 0 || c.Observability.MaxSelfCPUPercent > 50 {
+		return errors.New("observability.max_self_cpu_percent must be finite and in (0, 50]")
 	}
 
 	return nil
 }
 
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func isLoopbackHost(host string) bool {
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
