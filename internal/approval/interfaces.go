@@ -32,6 +32,7 @@ type ActionProposal struct {
 	ExpectedImpact string                  `json:"expected_impact"`
 	PossibleRisks  string                  `json:"possible_risks"`
 	ReadOnly       bool                    `json:"read_only"`
+	Status         DecisionStatus          `json:"status,omitempty"`
 	CreatedAt      time.Time               `json:"created_at"`
 	ExpiresAt      time.Time               `json:"expires_at"`
 }

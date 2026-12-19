@@ -162,9 +162,16 @@ func TestLocalServerAuthenticatedApprovalAndDismissalFlow(t *testing.T) {
 		t.Fatalf("expected 400 on unknown JSON field, got %d", badRec.Code)
 	}
 
-	// Valid approval -> execute -> audit recorded.
+	// Valid approval -> still listed as approved for Execute -> execute -> audit recorded.
 	if rec := doPost("/api/v1/approvals/prop-1/decide", `{"status":"approved","approved_by":"op","reason":"ok"}`); rec.Code != http.StatusOK {
 		t.Fatalf("decide failed: %d %s", rec.Code, rec.Body.String())
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/approvals", nil)
+	listReq.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"status":"approved"`) {
+		t.Fatalf("expected approved proposal to remain visible on GET /api/v1/approvals, got %d %s", listRec.Code, listRec.Body.String())
 	}
 	execRec := doPost("/api/v1/approvals/prop-1/execute", `{}`)
 	if execRec.Code != http.StatusOK {

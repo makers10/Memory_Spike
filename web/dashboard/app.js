@@ -139,29 +139,43 @@ async function refreshAll(preserveBanner = false) {
     const approvalsBox = document.getElementById('approvalsBox');
     const propList = approvals.items || [];
     approvalsBox.innerHTML = propList.length === 0
-      ? '<span class="muted">No pending approval proposals.</span>'
+      ? '<span class="muted">No pending or approved proposals.</span>'
       : '';
     propList.forEach(p => {
+      const status = p.status || 'pending';
+      const isPending = status === 'pending';
+      const isApproved = status === 'approved';
+      const modeLabel = p.read_only ? 'read-only' : 'impactful';
       const row = document.createElement('div');
       row.className = 'item';
       row.innerHTML = `
         <strong>${esc(p.summary)}</strong> (PID ${esc(p.target_process?.pid)} - ${esc(p.target_process?.name)})
+        <div class="muted">Status: ${esc(status)} | Action: ${esc(p.action_kind)} (${esc(modeLabel)}) | Expires: ${esc(p.expires_at)}</div>
         <div class="muted">Impact: ${esc(p.expected_impact)} | Risks: ${esc(p.possible_risks)}</div>`;
       const actBar = document.createElement('div');
       actBar.className = 'item-actions';
-      actBar.appendChild(createActionButton('Approve', '', () => {
+      const approveBtn = createActionButton('Approve', '', () => {
+        const msg = p.read_only
+          ? 'Proposal approved. Click Execute Approved to run read-only action.'
+          : 'Proposal approved. Review details and click Execute Approved.';
         postAction('/api/v1/approvals/' + encodeURIComponent(p.proposal_id) + '/decide',
           { status: 'approved', approved_by: 'dashboard-operator', reason: 'Explicit UI approval' },
-          'Proposal approved. Click Execute to run validated read-only diagnostic.');
-      }));
-      actBar.appendChild(createActionButton('Reject', 'secondary', () => {
+          msg);
+      });
+      approveBtn.disabled = isReadOnlyAPI || !isPending;
+      const rejectBtn = createActionButton('Reject', 'secondary', () => {
         postAction('/api/v1/approvals/' + encodeURIComponent(p.proposal_id) + '/decide',
           { status: 'rejected', approved_by: 'dashboard-operator', reason: 'Rejected via UI' },
           'Proposal rejected.');
-      }));
-      actBar.appendChild(createActionButton('Execute Approved', 'secondary', () => {
+      });
+      rejectBtn.disabled = isReadOnlyAPI || !isPending;
+      const execBtn = createActionButton('Execute Approved', 'secondary', () => {
         postAction('/api/v1/approvals/' + encodeURIComponent(p.proposal_id) + '/execute', {}, 'Approved action executed.');
-      }));
+      });
+      execBtn.disabled = isReadOnlyAPI || !isApproved;
+      actBar.appendChild(approveBtn);
+      actBar.appendChild(rejectBtn);
+      actBar.appendChild(execBtn);
       row.appendChild(actBar);
       approvalsBox.appendChild(row);
     });

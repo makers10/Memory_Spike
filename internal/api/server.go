@@ -388,16 +388,31 @@ func (s *LocalServer) handleListIncidents(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+type activeApprovalLister interface {
+	ListActive(ctx context.Context) ([]approval.ActionProposal, error)
+}
+
 func (s *LocalServer) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Gateway == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 		return
 	}
-	items, err := s.deps.Gateway.ListPending(r.Context())
+	var (
+		items []approval.ActionProposal
+		err   error
+	)
+	if lister, ok := s.deps.Gateway.(activeApprovalLister); ok {
+		items, err = lister.ListActive(r.Context())
+	} else {
+		items, err = s.deps.Gateway.ListPending(r.Context())
+	}
 	if err != nil {
-		s.logger.Error("list pending approvals failed", "error", err)
+		s.logger.Error("list active approvals failed", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+	if items == nil {
+		items = []approval.ActionProposal{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

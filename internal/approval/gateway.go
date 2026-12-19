@@ -351,7 +351,33 @@ func (g *SafeGateway) ListPending(ctx context.Context) ([]ActionProposal, error)
 	var out []ActionProposal
 	for _, entry := range g.proposals {
 		if entry.status == StatusPending && now.Before(entry.proposal.ExpiresAt) {
-			out = append(out, entry.proposal)
+			p := entry.proposal
+			p.Status = entry.status
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+// ListActive returns all non-expired pending and approved (awaiting execution) proposals
+// ordered by CreatedAt ascending so operators can complete the Approve -> Execute flow.
+func (g *SafeGateway) ListActive(ctx context.Context) ([]ActionProposal, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := g.nowFn()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	out := make([]ActionProposal, 0)
+	for _, entry := range g.proposals {
+		if (entry.status == StatusPending || entry.status == StatusApproved) && now.Before(entry.proposal.ExpiresAt) {
+			p := entry.proposal
+			p.Status = entry.status
+			out = append(out, p)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
