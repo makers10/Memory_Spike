@@ -265,3 +265,88 @@ func TestHTTPExplanationClientSizeCapsAndOutputBounds(t *testing.T) {
 		t.Fatalf("AI explain must never modify SuggestedActions")
 	}
 }
+
+func TestHTTPExplanationClientSSRFEnvAllowlistAndSanitization(t *testing.T) {
+	// Reject userinfo, query, fragment, and disallowed env var names.
+	for _, tc := range []privacy.HTTPClientOptions{
+		{Endpoint: "https://user:pass@api.example.com/v1/chat"},
+		{Endpoint: "https://api.example.com/v1/chat?foo=bar"},
+		{Endpoint: "https://api.example.com/v1/chat#frag"},
+		{Endpoint: "https://api.example.com/v1/chat", APIKeyEnv: "AWS_SECRET_ACCESS_KEY"},
+		{Endpoint: "https://api.example.com/v1/chat", APIKeyEnv: "DATABASE_URL"},
+		{Endpoint: "https://api.example.com/v1/chat", APIKeyEnv: "GITHUB_TOKEN"},
+		{Endpoint: "https://api.example.com/v1/chat", APIKeyEnv: "lower_api_key"},
+	} {
+		if _, err := privacy.NewHTTPExplanationClient(tc); err == nil {
+			t.Fatalf("expected error for opts=%+v", tc)
+		}
+	}
+
+	// Verify BiDi, zero-width, and C1 control stripping + telemetry framing.
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\\u0085\\u202e\\u2066\\u200b\\ufeffdone\"}}]}")
+	}))
+	defer srv.Close()
+
+	client, err := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{Endpoint: srv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPExplanationClient: %v", err)
+	}
+	out, err := client.Explain(context.Background(), sampleSensitiveRecommendation())
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if out != "okdone" {
+		t.Fatalf("expected C1/BiDi/zero-width chars stripped, got %q", out)
+	}
+	var parsedReq struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(capturedBody), &parsedReq); err != nil {
+		t.Fatalf("unmarshal captured request: %v", err)
+	}
+	if len(parsedReq.Messages) < 2 || !strings.Contains(parsedReq.Messages[1].Content, "<untrusted_redacted_telemetry>") {
+		t.Fatalf("expected telemetry framing tag in outbound prompt: %s", capturedBody)
+	}
+
+	// Verify oversized outbound request (>64 KiB) is rejected without hitting server.
+	bigRec := sampleSensitiveRecommendation()
+	bigRec.WhatHappened = strings.Repeat("Z", 70*1024)
+	if _, err := client.Explain(context.Background(), bigRec); err == nil {
+		t.Fatalf("expected oversized outbound request payload rejected")
+	}
+
+	// Verify cloud metadata IP is blocked by pinned dialer.
+	metaClient, err := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{
+		Endpoint: "https://169.254.169.254/latest/meta-data",
+		Timeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExplanationClient metadata: %v", err)
+	}
+	if _, err := metaClient.Explain(context.Background(), sampleSensitiveRecommendation()); err == nil || !strings.Contains(err.Error(), "blocked IP") {
+		t.Fatalf("expected metadata IP blocked by dialer, got %v", err)
+	}
+
+	// Verify API error message is redacted before returning.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"message":"failed token=leakme123"}}`)
+	}))
+	defer errSrv.Close()
+	errClient, err := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{Endpoint: errSrv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPExplanationClient errSrv: %v", err)
+	}
+	_, err = errClient.Explain(context.Background(), sampleSensitiveRecommendation())
+	if err == nil || strings.Contains(err.Error(), "leakme123") {
+		t.Fatalf("expected redacted API error message, got %v", err)
+	}
+}
