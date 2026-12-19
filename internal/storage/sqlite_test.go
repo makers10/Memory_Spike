@@ -1,12 +1,18 @@
 package storage_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"math"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/config"
@@ -260,5 +266,198 @@ func TestSQLiteStorePrunesIncidentsAndEnforcesMaxSize(t *testing.T) {
 	rem, err := store.QueryProcessHistory(ctx, "bulk", t0.Add(-time.Minute), 100)
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected bulk rows trimmed under 1-byte test limit, got %d err=%v", len(rem), err)
+	}
+}
+
+func TestSQLiteStoreNewestLimitZeroStartTimeAndSecureDelete(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "newest.db")
+	cfg := config.DefaultConfig().Storage
+	cfg.DatabasePath = dbPath
+
+	store, err := storage.NewSQLiteStore(cfg)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	const sentinelKey = "sentinel-wipe-secret-app-key-99182"
+
+	var snaps []metrics.MetricSnapshot
+	for i := 0; i < 30; i++ {
+		ts := t0.Add(time.Duration(i) * time.Second)
+		huge := uint64(math.MaxUint64)
+		snaps = append(snaps, metrics.MetricSnapshot{
+			CollectedAt: ts,
+			System: metrics.SystemResourceMetrics{
+				Timestamp: ts,
+				Platform:  metrics.PlatformLinux,
+				Memory: metrics.SystemMemoryMetrics{
+					TotalRAMBytes:         huge,
+					UsedRAMBytes:          uint64(i + 1),
+					MemoryPressurePercent: math.NaN(),
+				},
+				CPUUsagePercent:  math.Inf(1),
+				DiskUsagePercent: math.Inf(-1),
+			},
+			Processes: []metrics.ProcessMetrics{
+				{
+					Identity: metrics.ProcessIdentity{
+						PID:       int32(1000 + i),
+						PPID:      1,
+						Name:      "svc",
+						StartTime: time.Time{}, // zero must remain zero
+						AppKey:    sentinelKey,
+					},
+					Memory: metrics.ProcessMemoryMetrics{
+						RSSBytes:    metrics.Uint64Ptr(uint64(i+1) * 1024),
+						PrimaryKind: metrics.MetricRSS,
+					},
+					CPUPercent: math.NaN(),
+					SampledAt:  ts,
+				},
+			},
+		})
+	}
+	if err := store.WriteSnapshotBatch(ctx, snaps); err != nil {
+		t.Fatalf("WriteSnapshotBatch: %v", err)
+	}
+
+	// QueryProcessHistory must return the newest 5 rows in ascending chronological order.
+	procHist, err := store.QueryProcessHistory(ctx, sentinelKey, t0.Add(-time.Minute), 5)
+	if err != nil {
+		t.Fatalf("QueryProcessHistory: %v", err)
+	}
+	if len(procHist) != 5 {
+		t.Fatalf("expected 5 newest process rows, got %d", len(procHist))
+	}
+	for i, row := range procHist {
+		wantPID := int32(1025 + i)
+		if row.Identity.PID != wantPID {
+			t.Fatalf("procHist[%d].PID=%d want %d", i, row.Identity.PID, wantPID)
+		}
+		if !row.Identity.StartTime.IsZero() {
+			t.Fatalf("expected zero StartTime to stay zero, got %v", row.Identity.StartTime)
+		}
+		if math.IsNaN(row.CPUPercent) || row.CPUPercent != 0 {
+			t.Fatalf("expected sanitized CPUPercent=0, got %v", row.CPUPercent)
+		}
+	}
+
+	// QuerySystemHistory must also return the newest 5 rows ascending.
+	sysHist, err := store.QuerySystemHistory(ctx, t0.Add(-time.Minute), 5)
+	if err != nil {
+		t.Fatalf("QuerySystemHistory: %v", err)
+	}
+	if len(sysHist) != 5 {
+		t.Fatalf("expected 5 newest system rows, got %d", len(sysHist))
+	}
+	for i, row := range sysHist {
+		wantUsed := uint64(26 + i)
+		if row.Memory.UsedRAMBytes != wantUsed {
+			t.Fatalf("sysHist[%d].UsedRAMBytes=%d want %d", i, row.Memory.UsedRAMBytes, wantUsed)
+		}
+		if row.Memory.TotalRAMBytes != math.MaxInt64 {
+			t.Fatalf("expected clamped TotalRAMBytes=MaxInt64, got %d", row.Memory.TotalRAMBytes)
+		}
+		if math.IsNaN(row.Memory.MemoryPressurePercent) || math.IsInf(row.CPUUsagePercent, 0) || math.IsInf(row.DiskUsagePercent, 0) {
+			t.Fatalf("expected non-finite floats sanitized: %+v", row)
+		}
+	}
+
+	// SaveInvestigation conflict must update created_at_ns, app_key, and pid.
+	if err := store.SaveInvestigation(ctx, investigation.Report{
+		IncidentID: "inc-upsert",
+		CreatedAt:  t0,
+		Signal:     detection.Signal{Process: metrics.ProcessIdentity{PID: 1, Name: "old", AppKey: "old"}},
+	}); err != nil {
+		t.Fatalf("SaveInvestigation initial: %v", err)
+	}
+	if err := store.SaveInvestigation(ctx, investigation.Report{
+		IncidentID: "inc-upsert",
+		CreatedAt:  t0.Add(time.Hour),
+		Signal:     detection.Signal{Process: metrics.ProcessIdentity{PID: 2, Name: "new", AppKey: "new"}},
+	}); err != nil {
+		t.Fatalf("SaveInvestigation update: %v", err)
+	}
+
+	// DatabaseSizeBytes must account for the WAL file when present.
+	sz, err := store.DatabaseSizeBytes(ctx)
+	if err != nil || sz <= 0 {
+		t.Fatalf("DatabaseSizeBytes: sz=%d err=%v", sz, err)
+	}
+
+	// DeleteAllHistory must scrub erased pages so sentinel bytes are absent on disk.
+	if err := store.DeleteAllHistory(ctx); err != nil {
+		t.Fatalf("DeleteAllHistory: %v", err)
+	}
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		data, rErr := os.ReadFile(p)
+		if errors.Is(rErr, os.ErrNotExist) {
+			continue
+		}
+		if rErr != nil {
+			t.Fatalf("ReadFile(%s): %v", p, rErr)
+		}
+		if bytes.Contains(data, []byte(sentinelKey)) {
+			t.Fatalf("sentinel bytes remained in %s after DeleteAllHistory", p)
+		}
+	}
+}
+
+func TestSQLiteStoreEnforceMaxSizeLeavesNoOrphanRecommendations(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "orphans.db")
+	cfg := config.DefaultConfig().Storage
+	cfg.DatabasePath = dbPath
+
+	store, err := storage.NewSQLiteStore(cfg)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+
+	if err := store.SaveInvestigation(ctx, investigation.Report{
+		IncidentID: "inc-parent",
+		CreatedAt:  t0,
+		Signal:     detection.Signal{Process: metrics.ProcessIdentity{PID: 42, Name: "app", AppKey: "app"}},
+	}); err != nil {
+		t.Fatalf("SaveInvestigation: %v", err)
+	}
+	// Recommendation with a newer timestamp than its parent incident.
+	if err := store.SaveRecommendation(ctx, recommendation.Recommendation{
+		ID:         "rec-child",
+		IncidentID: "inc-parent",
+		CreatedAt:  t0.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveRecommendation: %v", err)
+	}
+
+	if _, err := store.EnforceMaxSize(ctx, 1); err != nil {
+		t.Fatalf("EnforceMaxSize: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	var orphans int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM recommendations WHERE incident_id NOT IN (SELECT incident_id FROM incidents)`).Scan(&orphans); err != nil {
+		t.Fatalf("count orphans: %v", err)
+	}
+	if orphans != 0 {
+		t.Fatalf("expected 0 orphan recommendations after EnforceMaxSize, got %d", orphans)
+	}
+	var remaining int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM recommendations`).Scan(&remaining); err != nil {
+		t.Fatalf("count recommendations: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining recommendations after EnforceMaxSize(1), got %d", remaining)
 	}
 }

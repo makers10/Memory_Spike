@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -70,7 +71,7 @@ func NewSQLiteStore(cfg config.StorageConfig) (*SQLiteStore, error) {
 		return nil, err
 	}
 	if !isMemory {
-		_ = os.Chmod(cfg.DatabasePath, 0o600)
+		chmodSQLiteFiles(cfg.DatabasePath)
 		if rdb, rErr := sql.Open("sqlite", cfg.DatabasePath); rErr == nil {
 			rdb.SetMaxOpenConns(1)
 			rdb.SetMaxIdleConns(1)
@@ -89,6 +90,7 @@ func (s *SQLiteStore) configurePragmas(ctx context.Context, enableWAL bool) erro
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA foreign_keys = ON;",
+		"PRAGMA secure_delete = ON;",
 	}
 	if enableWAL {
 		pragmas = append([]string{"PRAGMA journal_mode = WAL;"}, pragmas...)
@@ -195,18 +197,18 @@ func (s *SQLiteStore) WriteSnapshotBatch(ctx context.Context, snapshots []metric
 		if _, err := sysStmt.ExecContext(ctx,
 			ts.UTC().UnixNano(),
 			string(snap.System.Platform),
-			int64(snap.System.Memory.TotalRAMBytes),
-			int64(snap.System.Memory.UsedRAMBytes),
-			int64(snap.System.Memory.AvailableRAMBytes),
-			int64(snap.System.Memory.CachedBytes),
-			int64(snap.System.Memory.SwapTotalBytes),
-			int64(snap.System.Memory.SwapUsedBytes),
-			int64(snap.System.Memory.SwapFreeBytes),
-			snap.System.Memory.MemoryPressurePercent,
-			snap.System.CPUUsagePercent,
-			int64(snap.System.DiskTotalBytes),
-			int64(snap.System.DiskUsedBytes),
-			snap.System.DiskUsagePercent,
+			clampUint64ToInt64(snap.System.Memory.TotalRAMBytes),
+			clampUint64ToInt64(snap.System.Memory.UsedRAMBytes),
+			clampUint64ToInt64(snap.System.Memory.AvailableRAMBytes),
+			clampUint64ToInt64(snap.System.Memory.CachedBytes),
+			clampUint64ToInt64(snap.System.Memory.SwapTotalBytes),
+			clampUint64ToInt64(snap.System.Memory.SwapUsedBytes),
+			clampUint64ToInt64(snap.System.Memory.SwapFreeBytes),
+			sanitizeFloat(snap.System.Memory.MemoryPressurePercent),
+			sanitizeFloat(snap.System.CPUUsagePercent),
+			clampUint64ToInt64(snap.System.DiskTotalBytes),
+			clampUint64ToInt64(snap.System.DiskUsedBytes),
+			sanitizeFloat(snap.System.DiskUsagePercent),
 		); err != nil {
 			return fmt.Errorf("insert system_metrics: %w", err)
 		}
@@ -220,12 +222,16 @@ func (s *SQLiteStore) WriteSnapshotBatch(ctx context.Context, snapshots []metric
 			if p.IsSelf {
 				isSelf = 1
 			}
+			var startNs int64
+			if !p.Identity.StartTime.IsZero() {
+				startNs = p.Identity.StartTime.UTC().UnixNano()
+			}
 			if _, err := procStmt.ExecContext(ctx,
 				pTS.UTC().UnixNano(),
 				p.Identity.PID,
 				p.Identity.PPID,
 				p.Identity.Name,
-				p.Identity.StartTime.UTC().UnixNano(),
+				startNs,
 				p.Identity.AppKey,
 				string(p.Memory.PrimaryKind),
 				nullUint64(p.Memory.RSSBytes),
@@ -234,7 +240,7 @@ func (s *SQLiteStore) WriteSnapshotBatch(ctx context.Context, snapshots []metric
 				nullUint64(p.Memory.PrivateBytes),
 				nullUint64(p.Memory.SharedBytes),
 				nullUint64(p.Memory.SwapBytes),
-				p.CPUPercent,
+				sanitizeFloat(p.CPUPercent),
 				isSelf,
 			); err != nil {
 				return fmt.Errorf("insert process_metrics: %w", err)
@@ -246,10 +252,14 @@ func (s *SQLiteStore) WriteSnapshotBatch(ctx context.Context, snapshots []metric
 		return fmt.Errorf("commit batch tx: %w", err)
 	}
 	tx = nil
+	if !s.isMemory() {
+		chmodSQLiteFiles(s.dbPath)
+	}
 	return nil
 }
 
-// QueryProcessHistory returns process metric history for an appKey since the given time.
+// QueryProcessHistory returns the most recent limit process metric rows for an appKey
+// since the given time, ordered chronologically (oldest-to-newest).
 func (s *SQLiteStore) QueryProcessHistory(ctx context.Context, appKey string, since time.Time, limit int) ([]metrics.ProcessMetrics, error) {
 	if limit <= 0 {
 		limit = 1000
@@ -260,7 +270,7 @@ func (s *SQLiteStore) QueryProcessHistory(ctx context.Context, appKey string, si
 		       cpu_percent, is_self
 		FROM process_metrics
 		WHERE app_key = ? AND sampled_at_ns >= ?
-		ORDER BY sampled_at_ns ASC
+		ORDER BY sampled_at_ns DESC, rowid DESC
 		LIMIT ?
 	`, appKey, since.UTC().UnixNano(), limit)
 	if err != nil {
@@ -282,12 +292,16 @@ func (s *SQLiteStore) QueryProcessHistory(ctx context.Context, appKey string, si
 		); err != nil {
 			return nil, fmt.Errorf("scan process_metrics: %w", err)
 		}
+		var startTime time.Time
+		if startNs != 0 {
+			startTime = time.Unix(0, startNs).UTC()
+		}
 		out = append(out, metrics.ProcessMetrics{
 			Identity: metrics.ProcessIdentity{
 				PID:       pid,
 				PPID:      ppid,
 				Name:      name,
-				StartTime: time.Unix(0, startNs).UTC(),
+				StartTime: startTime,
 				AppKey:    key,
 			},
 			Memory: metrics.ProcessMemoryMetrics{
@@ -304,10 +318,17 @@ func (s *SQLiteStore) QueryProcessHistory(ctx context.Context, appKey string, si
 			IsSelf:     isSelf != 0,
 		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
-// QuerySystemHistory returns system-wide metric history since the given time.
+// QuerySystemHistory returns the most recent limit system-wide metric rows
+// since the given time, ordered chronologically (oldest-to-newest).
 func (s *SQLiteStore) QuerySystemHistory(ctx context.Context, since time.Time, limit int) ([]metrics.SystemResourceMetrics, error) {
 	if limit <= 0 {
 		limit = 1000
@@ -318,7 +339,7 @@ func (s *SQLiteStore) QuerySystemHistory(ctx context.Context, since time.Time, l
 		       memory_pressure_pct, cpu_usage_pct, disk_total_bytes, disk_used_bytes, disk_usage_pct
 		FROM system_metrics
 		WHERE collected_at_ns >= ?
-		ORDER BY collected_at_ns ASC
+		ORDER BY collected_at_ns DESC, rowid DESC
 		LIMIT ?
 	`, since.UTC().UnixNano(), limit)
 	if err != nil {
@@ -360,7 +381,13 @@ func (s *SQLiteStore) QuerySystemHistory(ctx context.Context, since time.Time, l
 			DiskUsagePercent: diskPct,
 		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 // UpsertBaseline saves or updates a learned baseline for an app/metric/hour-bucket.
@@ -394,8 +421,8 @@ func (s *SQLiteStore) UpsertBaseline(ctx context.Context, b baseline.Baseline) e
 			updated_at_ns = excluded.updated_at_ns
 	`,
 		b.AppKey, string(b.MetricKind), bucket, b.SampleCount, int64(b.ObservationDuration),
-		int64(b.MedianBytes), int64(b.P75Bytes), int64(b.P90Bytes), int64(b.P95Bytes), int64(b.P99Bytes),
-		b.MeanBytes, b.StdDevBytes, b.ConfidenceScore, string(b.Confidence), updated.UTC().UnixNano(),
+		clampUint64ToInt64(b.MedianBytes), clampUint64ToInt64(b.P75Bytes), clampUint64ToInt64(b.P90Bytes), clampUint64ToInt64(b.P95Bytes), clampUint64ToInt64(b.P99Bytes),
+		sanitizeFloat(b.MeanBytes), sanitizeFloat(b.StdDevBytes), sanitizeFloat(b.ConfidenceScore), string(b.Confidence), updated.UTC().UnixNano(),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert baseline: %w", err)
@@ -454,7 +481,11 @@ func (s *SQLiteStore) SaveInvestigation(ctx context.Context, report investigatio
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO incidents (incident_id, created_at_ns, app_key, pid, report_json)
 		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(incident_id) DO UPDATE SET report_json = excluded.report_json
+		ON CONFLICT(incident_id) DO UPDATE SET
+			created_at_ns = excluded.created_at_ns,
+			app_key = excluded.app_key,
+			pid = excluded.pid,
+			report_json = excluded.report_json
 	`, report.IncidentID, report.CreatedAt.UTC().UnixNano(), report.Signal.Process.AppKey, report.Signal.Process.PID, string(raw))
 	if err != nil {
 		return fmt.Errorf("save investigation: %w", err)
@@ -488,7 +519,10 @@ func (s *SQLiteStore) MarkDismissed(ctx context.Context, incidentID string, reas
 	if err != nil {
 		return fmt.Errorf("dismiss incident: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("dismiss incident rows affected: %w", err)
+	}
 	if n == 0 {
 		return ErrNotFound
 	}
@@ -548,7 +582,7 @@ func (s *SQLiteStore) PruneOlderThan(ctx context.Context, cutoff time.Time) (int
 	if err != nil {
 		return 0, fmt.Errorf("prune system_metrics: %w", err)
 	}
-	res3, err := tx.ExecContext(ctx, `DELETE FROM recommendations WHERE created_at_ns < ?`, cutoffNs)
+	res3, err := tx.ExecContext(ctx, `DELETE FROM recommendations WHERE created_at_ns < ? OR incident_id IN (SELECT incident_id FROM incidents WHERE created_at_ns < ?)`, cutoffNs, cutoffNs)
 	if err != nil {
 		return 0, fmt.Errorf("prune recommendations: %w", err)
 	}
@@ -561,21 +595,41 @@ func (s *SQLiteStore) PruneOlderThan(ctx context.Context, cutoff time.Time) (int
 	}
 	tx = nil
 
-	n1, _ := res1.RowsAffected()
-	n2, _ := res2.RowsAffected()
-	n3, _ := res3.RowsAffected()
-	n4, _ := res4.RowsAffected()
+	n1, err := res1.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune process_metrics rows: %w", err)
+	}
+	n2, err := res2.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune system_metrics rows: %w", err)
+	}
+	n3, err := res3.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune recommendations rows: %w", err)
+	}
+	n4, err := res4.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune incidents rows: %w", err)
+	}
 	return n1 + n2 + n3 + n4, nil
 }
 
 // EnforceMaxSize trims oldest metric and incident batches when database size exceeds maxBytes.
+// Child recommendations are removed alongside parent incidents to avoid orphan rows, and
+// compaction (VACUUM + WAL checkpoint) runs once after trimming instead of every pass.
 func (s *SQLiteStore) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64, error) {
 	if maxBytes <= 0 {
 		return 0, nil
 	}
 	var totalDeleted int64
 	for pass := 0; pass < 10; pass++ {
-		sz, err := s.DatabaseSizeBytes(ctx)
+		var sz int64
+		var err error
+		if pass == 0 {
+			sz, err = s.DatabaseSizeBytes(ctx)
+		} else {
+			sz, err = s.liveDatabaseSizeBytes(ctx)
+		}
 		if err != nil {
 			return totalDeleted, err
 		}
@@ -584,29 +638,61 @@ func (s *SQLiteStore) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64
 		}
 		var passDeleted int64
 		for _, stmt := range []string{
-			`DELETE FROM process_metrics WHERE rowid IN (SELECT rowid FROM process_metrics ORDER BY sampled_at_ns ASC LIMIT 500)`,
-			`DELETE FROM system_metrics WHERE rowid IN (SELECT rowid FROM system_metrics ORDER BY collected_at_ns ASC LIMIT 200)`,
-			`DELETE FROM recommendations WHERE rowid IN (SELECT rowid FROM recommendations ORDER BY created_at_ns ASC LIMIT 100)`,
-			`DELETE FROM incidents WHERE rowid IN (SELECT rowid FROM incidents ORDER BY created_at_ns ASC LIMIT 100)`,
+			`DELETE FROM process_metrics WHERE rowid IN (SELECT rowid FROM process_metrics ORDER BY sampled_at_ns ASC LIMIT 1000)`,
+			`DELETE FROM system_metrics WHERE rowid IN (SELECT rowid FROM system_metrics ORDER BY collected_at_ns ASC LIMIT 400)`,
+			`DELETE FROM recommendations WHERE incident_id IN (SELECT incident_id FROM incidents ORDER BY created_at_ns ASC LIMIT 200)`,
+			`DELETE FROM incidents WHERE rowid IN (SELECT rowid FROM incidents ORDER BY created_at_ns ASC LIMIT 200)`,
+			`DELETE FROM recommendations WHERE rowid IN (SELECT rowid FROM recommendations ORDER BY created_at_ns ASC LIMIT 200)`,
 		} {
 			res, err := s.db.ExecContext(ctx, stmt)
 			if err != nil {
 				return totalDeleted, fmt.Errorf("enforce max size prune: %w", err)
 			}
-			n, _ := res.RowsAffected()
+			n, rErr := res.RowsAffected()
+			if rErr != nil {
+				return totalDeleted, fmt.Errorf("enforce max size rows affected: %w", rErr)
+			}
 			passDeleted += n
 		}
 		totalDeleted += passDeleted
 		if passDeleted == 0 {
 			break
 		}
-		_, _ = s.db.ExecContext(ctx, `VACUUM;`)
-		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	}
+	if totalDeleted > 0 {
+		if _, err := s.db.ExecContext(ctx, `VACUUM;`); err != nil {
+			return totalDeleted, fmt.Errorf("vacuum after size enforcement: %w", err)
+		}
+		if !s.isMemory() {
+			if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+				return totalDeleted, fmt.Errorf("wal checkpoint after size enforcement: %w", err)
+			}
+			chmodSQLiteFiles(s.dbPath)
+		}
 	}
 	return totalDeleted, nil
 }
 
-// DeleteAllHistory removes all stored metric history, baselines, and incident records.
+func (s *SQLiteStore) liveDatabaseSizeBytes(ctx context.Context) (int64, error) {
+	var pageCount, freelistCount, pageSize int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA page_count;`).Scan(&pageCount); err != nil {
+		return 0, fmt.Errorf("query page_count: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelistCount); err != nil {
+		return 0, fmt.Errorf("query freelist_count: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
+		return 0, fmt.Errorf("query page_size: %w", err)
+	}
+	livePages := pageCount - freelistCount
+	if livePages < 0 {
+		livePages = 0
+	}
+	return livePages * pageSize, nil
+}
+
+// DeleteAllHistory removes all stored metric history, baselines, and incident records,
+// then compacts and truncates the WAL so erased pages are not retained on disk.
 func (s *SQLiteStore) DeleteAllHistory(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -627,10 +713,19 @@ func (s *SQLiteStore) DeleteAllHistory(ctx context.Context) error {
 		return fmt.Errorf("commit delete-all tx: %w", err)
 	}
 	tx = nil
+	if _, err := s.db.ExecContext(ctx, `VACUUM;`); err != nil {
+		return fmt.Errorf("vacuum after delete-all: %w", err)
+	}
+	if !s.isMemory() {
+		if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			return fmt.Errorf("wal checkpoint after delete-all: %w", err)
+		}
+		chmodSQLiteFiles(s.dbPath)
+	}
 	return nil
 }
 
-// DatabaseSizeBytes returns the current SQLite database size in bytes.
+// DatabaseSizeBytes returns the current SQLite database size in bytes (including WAL file if present).
 func (s *SQLiteStore) DatabaseSizeBytes(ctx context.Context) (int64, error) {
 	var pageCount, pageSize int64
 	if err := s.db.QueryRowContext(ctx, `PRAGMA page_count;`).Scan(&pageCount); err != nil {
@@ -639,7 +734,13 @@ func (s *SQLiteStore) DatabaseSizeBytes(ctx context.Context) (int64, error) {
 	if err := s.db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
 		return 0, fmt.Errorf("query page_size: %w", err)
 	}
-	return pageCount * pageSize, nil
+	total := pageCount * pageSize
+	if !s.isMemory() {
+		if info, err := os.Stat(s.dbPath + "-wal"); err == nil {
+			total += info.Size()
+		}
+	}
+	return total, nil
 }
 
 // Close closes the underlying SQLite connection cleanly.
@@ -658,11 +759,35 @@ func (s *SQLiteStore) Close() error {
 	return firstErr
 }
 
+func (s *SQLiteStore) isMemory() bool {
+	return s.dbPath == ":memory:" || strings.HasPrefix(s.dbPath, "file::memory:")
+}
+
+func chmodSQLiteFiles(dbPath string) {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+func sanitizeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
 func nullUint64(p *uint64) sql.NullInt64 {
 	if p == nil {
 		return sql.NullInt64{}
 	}
-	return sql.NullInt64{Int64: int64(*p), Valid: true}
+	return sql.NullInt64{Int64: clampUint64ToInt64(*p), Valid: true}
 }
 
 func ptrUint64(v sql.NullInt64) *uint64 {
