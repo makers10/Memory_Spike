@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -25,6 +27,9 @@ func main() {
 		os.Stderr,
 		"memguard-agent",
 	); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintf(os.Stderr, "memguard-agent error: %v\n", err)
 		os.Exit(1)
 	}

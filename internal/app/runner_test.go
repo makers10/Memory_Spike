@@ -302,7 +302,6 @@ func TestRunHistoryDeleteClearsInMemoryBaselinesAcrossShutdownFlush(t *testing.T
 
 func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 	var aiCalls atomic.Int32
-	aiDone := make(chan struct{})
 	slowAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		aiCalls.Add(1)
 		select {
@@ -312,11 +311,6 @@ func TestRunSlowCloudAIDoesNotBlockSnapshotLoop(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Slow advisory response"}}]}`))
-		select {
-		case <-aiDone:
-		default:
-			close(aiDone)
-		}
 	}))
 	defer slowAI.Close()
 

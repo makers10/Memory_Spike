@@ -4,13 +4,18 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/memory-spike/memguard/internal/alerting"
@@ -62,7 +67,8 @@ func Run(
 		return fmt.Errorf("default config invalid: %w", err)
 	}
 
-	logger := logging.NewLogger(cfg.Logging, stdout)
+	redactor := privacy.NewStrictRedactor(cfg.Privacy)
+	logger := logging.NewLoggerWithRedactor(cfg.Logging, stdout, redactor.RedactText).With("run_id", newRunID())
 	selfCol := collector.NewRuntimeSelfCollector(selfProbe)
 	selfFilter := process.NewSelfProcessFilter(0)
 	appGrouper := process.NewPrivacySafeAppGrouper()
@@ -157,8 +163,7 @@ func Run(
 	if !privacyPolicy.IsLocalOnly() {
 		logger.Warn("privacy local_only is disabled; external features remain advisory only")
 	}
-	redactor := privacy.NewStrictRedactor(cfg.Privacy)
-	var aiDispatcher *aiAdvisoryDispatcher
+	var aiClient privacy.AIExplanationClient
 	if cfg.Privacy.CloudAIEnabled && cfg.Privacy.CloudAIEndpoint != "" {
 		httpClient, aiErr := privacy.NewHTTPExplanationClient(privacy.HTTPClientOptions{
 			Endpoint:  cfg.Privacy.CloudAIEndpoint,
@@ -169,19 +174,24 @@ func Run(
 		if aiErr != nil {
 			logger.Warn("cloud AI explanation client disabled due to configuration error", "error", aiErr)
 		} else {
-			aiClient := privacy.NewGuardedAIClient(privacyPolicy, redactor, httpClient)
-			aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
+			aiClient = privacy.NewGuardedAIClient(privacyPolicy, redactor, httpClient)
 			logger.Info("cloud AI advisory client configured", "provider", cfg.Privacy.CloudAIProvider)
 		}
 	}
+	var aiDispatcher *aiAdvisoryDispatcher
 
 	processSnapshot := func(runCtx context.Context) error {
+		gen := retentionMgr.Gen()
 		snap, err := snapCol.CollectSnapshot(runCtx)
 		if err != nil {
 			return err
 		}
 		stateMu.Lock()
 		defer stateMu.Unlock()
+		if retentionMgr.Gen() != gen {
+			logger.Info("discarding in-flight snapshot collected before history wipe")
+			return nil
+		}
 
 		snapMu.Lock()
 		latestSnap = snap
@@ -223,7 +233,15 @@ func Run(
 	}
 
 	if *once {
+		if aiClient != nil {
+			aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
+		}
 		if err := processSnapshot(ctx); err != nil {
+			if aiDispatcher != nil {
+				closeCtx, cCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+				aiDispatcher.Close(closeCtx)
+				cCancel()
+			}
 			return err
 		}
 		flushCtx, cancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
@@ -235,7 +253,9 @@ func Run(
 			logger.Warn("final baseline flush warning", "error", err)
 		}
 		if aiDispatcher != nil {
-			aiDispatcher.Close()
+			aiCtx, aiCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+			aiDispatcher.Close(aiCtx)
+			aiCancel()
 		}
 		return nil
 	}
@@ -286,6 +306,8 @@ func Run(
 
 	var apiServer *api.LocalServer
 	var apiWG sync.WaitGroup
+	var apiCancel context.CancelFunc
+	apiErrCh := make(chan error, 1)
 	if cfg.API.Enabled {
 		var err error
 		apiServer, err = api.NewLocalServer(api.Dependencies{
@@ -298,7 +320,10 @@ func Run(
 			HealthProvider: func() (collector.HealthStatus, metrics.SelfMetrics) {
 				hCtx, hCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer hCancel()
-				sm, _ := selfCol.CollectSelf(hCtx)
+				sm, sErr := selfCol.CollectSelf(hCtx)
+				if sErr != nil {
+					logger.Warn("self metrics collection warning", "error", sErr)
+				}
 				return snapCol.Health(), sm
 			},
 			SuppressionProvider:     detector.Stats,
@@ -313,24 +338,25 @@ func Run(
 		if err != nil {
 			return fmt.Errorf("init local api server: %w", err)
 		}
+		var apiCtx context.Context
+		apiCtx, apiCancel = context.WithCancel(ctx)
 		if cfg.API.RequireAuthToken && cfg.API.AuthToken == "" {
 			tokenPath := filepath.Join(filepath.Dir(cfg.Approval.AuditLogPath), "api.token")
-			if err := os.WriteFile(tokenPath, []byte(apiServer.AuthToken()+"\n"), 0o600); err != nil {
+			tok := apiServer.AuthToken()
+			if err := writeTokenFileAtomically(tokenPath, tok); err != nil {
 				logger.Warn("failed to write ephemeral api token file", "path", tokenPath, "error", err)
-				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token generated)\n", cfg.API.ListenAddress)
+				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token generated)\n", apiServer.ListenAddress())
 			} else {
-				_ = os.Chmod(tokenPath, 0o600)
-				defer func() {
-					_ = os.Remove(tokenPath)
-				}()
-				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token written with 0600 permissions to %s)\n", cfg.API.ListenAddress, tokenPath)
+				defer removeTokenFileIfMatches(tokenPath, tok)
+				fmt.Fprintf(stderr, "MemGuard local dashboard listening on http://%s (ephemeral bearer token written with 0600 permissions to %s)\n", apiServer.ListenAddress(), tokenPath)
 			}
 		}
 		apiWG.Add(1)
 		go func() {
 			defer apiWG.Done()
-			if err := apiServer.Start(ctx); err != nil {
+			if err := apiServer.Start(apiCtx); err != nil {
 				logger.Warn("local api server stopped with error", "error", err)
+				apiErrCh <- err
 			}
 		}()
 	}
@@ -344,35 +370,58 @@ func Run(
 	)
 
 	if err := sched.Start(ctx); err != nil {
+		if apiCancel != nil {
+			apiCancel()
+			apiWG.Wait()
+		}
 		return err
 	}
+	if aiClient != nil {
+		aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
+	}
 
-	<-ctx.Done()
-	stopCtx, cancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
-	defer cancel()
+	var apiStartErr error
+	select {
+	case <-ctx.Done():
+	case apiStartErr = <-apiErrCh:
+		logger.Error("local api server exited unexpectedly; shutting down", "error", apiStartErr)
+	}
+
+	if apiCancel != nil {
+		apiCancel()
+	}
 	if apiServer != nil {
-		if err := apiServer.Shutdown(stopCtx); err != nil {
+		apiStopCtx, apiStopCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+		if err := apiServer.Shutdown(apiStopCtx); err != nil {
 			logger.Warn("local api shutdown warning", "error", err)
 		}
+		apiStopCancel()
 		apiWG.Wait()
 	}
-	if err := sched.Stop(stopCtx); err != nil {
-		if aiDispatcher != nil {
-			aiDispatcher.Close()
-		}
-		return fmt.Errorf("graceful shutdown: %w", err)
-	}
+	schedStopCtx, schedStopCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+	schedErr := sched.Stop(schedStopCtx)
+	schedStopCancel()
 	if aiDispatcher != nil {
-		aiDispatcher.Close()
+		aiStopCtx, aiStopCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+		aiDispatcher.Close(aiStopCtx)
+		aiStopCancel()
 	}
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
 	stateMu.Lock()
-	if err := batcher.Close(stopCtx); err != nil {
+	if err := batcher.Close(flushCtx); err != nil {
 		logger.Warn("shutdown batch flush warning", "error", err)
 	}
-	if err := learner.Flush(stopCtx); err != nil {
+	if err := learner.Flush(flushCtx); err != nil {
 		logger.Warn("shutdown baseline flush warning", "error", err)
 	}
 	stateMu.Unlock()
+	flushCancel()
+	if schedErr != nil {
+		return fmt.Errorf("graceful shutdown: %w", schedErr)
+	}
+	if apiStartErr != nil {
+		return fmt.Errorf("local api server failed: %w", apiStartErr)
+	}
 	logger.Info("monitoring stopped cleanly", "service", serviceName)
 	return nil
 }
@@ -396,7 +445,9 @@ func investigateRecommendAndAlert(
 ) {
 	for _, sig := range sigs {
 		if sig.Recovered {
-			if al, notify, err := alertMgr.Process(ctx, sig, recommendation.Recommendation{}); err == nil && notify {
+			if al, notify, err := alertMgr.Process(ctx, sig, recommendation.Recommendation{}); err != nil {
+				logger.Warn("alert recovery warning", "pid", sig.Process.PID, "error", err)
+			} else if notify {
 				logger.Info("alert recovered",
 					"service", serviceName,
 					"alert_id", al.ID,
@@ -411,7 +462,10 @@ func investigateRecommendAndAlert(
 			logger.Warn("investigation warning", "pid", sig.Process.PID, "error", err)
 			continue
 		}
-		hist, _ := store.QueryProcessHistory(ctx, sig.Process.AppKey, rep.CreatedAt.Add(-30*time.Minute), 500)
+		hist, histErr := store.QueryProcessHistory(ctx, sig.Process.AppKey, rep.CreatedAt.Add(-30*time.Minute), 500)
+		if histErr != nil {
+			logger.Warn("query process history warning", "incident_id", rep.IncidentID, "error", histErr)
+		}
 		assess, assessErr := la.Analyze(ctx, rep, hist)
 		if assessErr != nil {
 			logger.Warn("leak analysis warning", "incident_id", rep.IncidentID, "error", assessErr)
@@ -440,6 +494,7 @@ func investigateRecommendAndAlert(
 		if notify && gateway != nil {
 			for _, act := range rec.SuggestedActions {
 				if act.Kind == "inspect_diagnostics" {
+					now := time.Now().UTC()
 					prop := approval.ActionProposal{
 						ProposalID:     fmt.Sprintf("prop-%s-%s", rep.IncidentID, act.ActionID),
 						IncidentID:     rep.IncidentID,
@@ -449,8 +504,8 @@ func investigateRecommendAndAlert(
 						ExpectedImpact: act.ExpectedImpact,
 						PossibleRisks:  act.Risks,
 						ReadOnly:       act.ReadOnlySafe,
-						CreatedAt:      rep.CreatedAt,
-						ExpiresAt:      rep.CreatedAt.Add(approvalTTL),
+						CreatedAt:      now,
+						ExpiresAt:      now.Add(approvalTTL),
 					}
 					if propErr := gateway.Propose(ctx, prop); propErr != nil {
 						logger.Warn("approval proposal warning", "incident_id", rep.IncidentID, "error", propErr)
@@ -541,9 +596,14 @@ func checkSelfBudget(logger *slog.Logger, obs config.ObservabilityConfig, sm met
 const DefaultShutdownWait = 5 * time.Second
 
 type historyRetentionResetter struct {
-	store   storage.RetentionManager
-	mu      *sync.Mutex
-	onReset func()
+	store    storage.RetentionManager
+	mu       *sync.Mutex
+	onReset  func()
+	resetGen atomic.Uint64
+}
+
+func (r *historyRetentionResetter) Gen() uint64 {
+	return r.resetGen.Load()
 }
 
 func (r *historyRetentionResetter) PruneOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
@@ -562,6 +622,7 @@ func (r *historyRetentionResetter) DeleteAllHistory(ctx context.Context) error {
 	if err := r.store.DeleteAllHistory(ctx); err != nil {
 		return err
 	}
+	r.resetGen.Add(1)
 	if r.onReset != nil {
 		r.onReset()
 	}
@@ -579,8 +640,10 @@ type aiAdvisoryDispatcher struct {
 	logger    *slog.Logger
 	svc       string
 	queue     chan aiAdvisoryJob
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 	closeOnce sync.Once
-	wg        sync.WaitGroup
+	dropped   atomic.Int64
 }
 
 func newAIAdvisoryDispatcher(ctx context.Context, client privacy.AIExplanationClient, logger *slog.Logger, svc string) *aiAdvisoryDispatcher {
@@ -590,42 +653,133 @@ func newAIAdvisoryDispatcher(ctx context.Context, client privacy.AIExplanationCl
 		logger: logger,
 		svc:    svc,
 		queue:  make(chan aiAdvisoryJob, 16),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 	}
-	d.wg.Add(1)
 	go d.run()
 	return d
 }
 
 func (d *aiAdvisoryDispatcher) run() {
-	defer d.wg.Done()
-	for job := range d.queue {
-		advisory, err := d.client.Explain(d.ctx, job.rec)
-		if err != nil {
-			if d.ctx.Err() == nil {
-				d.logger.Warn("cloud AI advisory warning", "incident_id", job.incidentID, "error", err)
-			}
-			continue
+	defer close(d.doneCh)
+	defer func() {
+		if r := recover(); r != nil {
+			d.logger.Error("cloud AI advisory worker recovered from panic", "panic", fmt.Sprint(r))
 		}
-		d.logger.Info("ai_advisory_explanation",
-			"service", d.svc,
-			"incident_id", job.incidentID,
-			"recommendation_id", job.rec.ID,
-			"advisory", advisory,
-		)
+	}()
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case job := <-d.queue:
+			advisory, err := d.client.Explain(d.ctx, job.rec)
+			if err != nil {
+				if d.ctx.Err() == nil {
+					d.logger.Warn("cloud AI advisory warning", "incident_id", job.incidentID, "error", err)
+				}
+				continue
+			}
+			d.logger.Info("ai_advisory_explanation",
+				"service", d.svc,
+				"incident_id", job.incidentID,
+				"recommendation_id", job.rec.ID,
+				"advisory_only", true,
+				"untrusted_ai_output", true,
+				"advisory", advisory,
+			)
+		}
 	}
 }
 
 func (d *aiAdvisoryDispatcher) Enqueue(incidentID string, rec recommendation.Recommendation) {
 	select {
+	case <-d.stopCh:
+		return
+	default:
+	}
+	select {
 	case d.queue <- aiAdvisoryJob{incidentID: incidentID, rec: rec}:
 	default:
-		d.logger.Warn("cloud AI advisory queue full; dropping advisory request", "incident_id", incidentID)
+		total := d.dropped.Add(1)
+		d.logger.Warn("cloud AI advisory queue full; dropping advisory request", "incident_id", incidentID, "total_dropped", total)
 	}
 }
 
-func (d *aiAdvisoryDispatcher) Close() {
+func (d *aiAdvisoryDispatcher) Close(ctx context.Context) {
 	d.closeOnce.Do(func() {
-		close(d.queue)
+		close(d.stopCh)
 	})
-	d.wg.Wait()
+	if ctx == nil {
+		<-d.doneCh
+		return
+	}
+	select {
+	case <-d.doneCh:
+	case <-ctx.Done():
+		d.logger.Warn("cloud AI advisory dispatcher shutdown timed out")
+	}
+}
+
+func writeTokenFileAtomically(tokenPath, token string) error {
+	if info, err := os.Lstat(tokenPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refusing to overwrite symlink token file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(tokenPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".api.token.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := io.WriteString(tmp, token+"\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, tokenPath); err != nil {
+		return err
+	}
+	cleanup = false
+	_ = os.Chmod(tokenPath, 0o600)
+	return nil
+}
+
+func removeTokenFileIfMatches(tokenPath, expectedToken string) {
+	data, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(data)) == expectedToken {
+		_ = os.Remove(tokenPath)
+	}
+}
+
+func newRunID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("run-%d", time.Now().UTC().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
