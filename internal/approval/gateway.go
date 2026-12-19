@@ -27,9 +27,10 @@ var (
 const defaultMaxProposals = 1000
 
 type proposalEntry struct {
-	proposal ActionProposal
-	status   DecisionStatus
-	decision *ApprovalDecision
+	proposal  ActionProposal
+	status    DecisionStatus
+	decision  *ApprovalDecision
+	executing bool
 }
 
 // SafeGateway enforces explicit user approval, TTL freshness, read-only posture,
@@ -213,6 +214,10 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		g.mu.Unlock()
 		return ExecutionResult{ProposalID: proposalID, Status: StatusPending, ExecutedAt: now}, ErrApprovalRequired
 	}
+	if entry.executing {
+		g.mu.Unlock()
+		return ExecutionResult{ProposalID: proposalID, Status: StatusApproved, ExecutedAt: now}, ErrAlreadyFinalized
+	}
 	if entry.status != StatusApproved || entry.decision == nil || entry.decision.ApprovedBy == "" {
 		st := entry.status
 		g.mu.Unlock()
@@ -257,12 +262,21 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		g.mu.Unlock()
 		return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ErrorMessage: ErrUnsupportedAction.Error(), ExecutedAt: now}, ErrUnsupportedAction
 	}
+	entry.executing = true
 	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		entry.executing = false
+		g.mu.Unlock()
+	}()
 
 	// Mandatory live PID + Name + StartTime revalidation before execution.
 	if g.cfg.RequirePIDAndStartTimeMatch {
 		if g.validator == nil {
-			return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ExecutedAt: now}, ErrPIDIdentityMismatch
+			g.mu.Lock()
+			entry.status = StatusFailed
+			g.mu.Unlock()
+			return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ErrorMessage: ErrPIDIdentityMismatch.Error(), ExecutedAt: now}, ErrPIDIdentityMismatch
 		}
 		same, err := g.validator.VerifySameProcess(ctx, prop.TargetProcess)
 		if err != nil || !same {
@@ -348,6 +362,9 @@ func (g *SafeGateway) evictOldestProposalLocked(now time.Time) {
 	found := false
 
 	for id, entry := range g.proposals {
+		if entry.executing {
+			continue
+		}
 		inactive := entry.status != StatusPending || !now.Before(entry.proposal.ExpiresAt)
 		if !found || (inactive && !victimInactive) || (inactive == victimInactive && entry.proposal.CreatedAt.Before(victimTime)) {
 			victimID = id

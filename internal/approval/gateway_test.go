@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,5 +321,86 @@ func TestSafeGatewayClampsFutureCreatedAtAndBoundsProposals(t *testing.T) {
 	pending, err := gw.ListPending(ctx)
 	if err != nil || len(pending) > 1000 {
 		t.Fatalf("expected pending bounded <= 1000, got %d err=%v", len(pending), err)
+	}
+}
+
+type blockingExecutor struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+	once    sync.Once
+}
+
+func (b *blockingExecutor) Execute(_ context.Context, _ approval.ActionProposal) (string, error) {
+	b.calls.Add(1)
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return "done", nil
+}
+
+func TestSafeGatewayConcurrentExecuteApprovedRunsOnce(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	clk := &fakeClock{now: t0}
+
+	target := metrics.ProcessIdentity{PID: 515, PPID: 1, Name: "worker", StartTime: t0.Add(-time.Hour), AppKey: "worker"}
+	mc := mocks.NewMockCollector(metrics.PlatformLinux, []mocks.Step{
+		{Processes: []metrics.ProcessMetrics{{Identity: target, Memory: metrics.ProcessMemoryMetrics{RSSBytes: metrics.Uint64Ptr(32 * 1024 * 1024), PrimaryKind: metrics.MetricRSS}}}},
+	})
+	exec := &blockingExecutor{started: make(chan struct{}), release: make(chan struct{})}
+	cfg := config.DefaultConfig().Approval
+	cfg.ApprovalTTL = 5 * time.Minute
+	gw := approval.NewSafeGateway(cfg, process.NewLiveIdentityValidator(mc), nil, map[string]approval.ActionExecutor{
+		"inspect_diagnostics": exec,
+	}, clk.Now)
+
+	prop := approval.ActionProposal{
+		ProposalID:     "race-1",
+		IncidentID:     "inc-race",
+		ActionKind:     "inspect_diagnostics",
+		TargetProcess:  target,
+		Summary:        "Race test",
+		ExpectedImpact: "None",
+		PossibleRisks:  "None",
+		ReadOnly:       true,
+	}
+	if err := gw.Propose(ctx, prop); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if err := gw.Decide(ctx, approval.ApprovalDecision{ProposalID: "race-1", Status: approval.StatusApproved, ApprovedBy: "op"}); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := gw.ExecuteApproved(ctx, "race-1")
+		errCh <- err
+	}()
+	<-exec.started
+
+	_, err2 := gw.ExecuteApproved(ctx, "race-1")
+	errCh <- err2
+	close(exec.release)
+	wg.Wait()
+	close(errCh)
+
+	if exec.calls.Load() != 1 {
+		t.Fatalf("expected executor to run exactly once, got %d", exec.calls.Load())
+	}
+	var successes, replays int
+	for err := range errCh {
+		if err == nil {
+			successes++
+		} else if errors.Is(err, approval.ErrAlreadyFinalized) {
+			replays++
+		} else {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if successes != 1 || replays != 1 {
+		t.Fatalf("expected 1 success and 1 replay rejection, got successes=%d replays=%d", successes, replays)
 	}
 }
