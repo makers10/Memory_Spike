@@ -461,3 +461,99 @@ func TestSQLiteStoreEnforceMaxSizeLeavesNoOrphanRecommendations(t *testing.T) {
 		t.Fatalf("expected 0 remaining recommendations after EnforceMaxSize(1), got %d", remaining)
 	}
 }
+
+type blockingFailStore struct {
+	started chan struct{}
+	release chan struct{}
+	fail    atomic.Bool
+	writes  atomic.Int32
+}
+
+func (b *blockingFailStore) WriteSnapshotBatch(_ context.Context, snaps []metrics.MetricSnapshot) error {
+	if b.started != nil {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+	}
+	if b.release != nil {
+		<-b.release
+	}
+	if b.fail.Load() {
+		return errors.New("simulated write failure")
+	}
+	b.writes.Add(int32(len(snaps)))
+	return nil
+}
+
+func (b *blockingFailStore) QueryProcessHistory(_ context.Context, _ string, _ time.Time, _ int) ([]metrics.ProcessMetrics, error) {
+	return nil, nil
+}
+func (b *blockingFailStore) QuerySystemHistory(_ context.Context, _ time.Time, _ int) ([]metrics.SystemResourceMetrics, error) {
+	return nil, nil
+}
+
+func TestBatchWriterDropsCountedAndResetBlocksStaleRequeue(t *testing.T) {
+	store := &blockingFailStore{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	store.fail.Store(true)
+
+	var callbackDrops atomic.Int64
+	bw := storage.NewBatchWriter(store, storage.BatchWriterOptions{
+		BatchSize: 2,
+		MaxBuffer: 4,
+		OnDrop:    func(n int) { callbackDrops.Add(int64(n)) },
+	})
+
+	ctx := context.Background()
+	// Start an in-flight flush that blocks, then Reset() before it fails.
+	_ = bw.Enqueue(ctx, metrics.MetricSnapshot{CollectedAt: time.Now()})
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- bw.Flush(ctx)
+	}()
+	<-store.started
+	bw.Reset()
+	close(store.release)
+	if err := <-flushDone; err == nil {
+		t.Fatalf("expected simulated flush error")
+	}
+
+	// Because Reset() happened while Flush was in flight, the stale failed batch must NOT be resurrected.
+	store.fail.Store(false)
+	if err := bw.Flush(ctx); err != nil {
+		t.Fatalf("Flush after reset: %v", err)
+	}
+	if store.writes.Load() != 0 {
+		t.Fatalf("expected 0 resurrected snapshots after Reset, got %d", store.writes.Load())
+	}
+
+	// Trigger overflow drops during persistent failure (BatchSize=2, MaxBuffer=4).
+	store2 := &blockingFailStore{}
+	store2.fail.Store(true)
+	var drops2 atomic.Int64
+	bw2 := storage.NewBatchWriter(store2, storage.BatchWriterOptions{
+		BatchSize: 2,
+		MaxBuffer: 4,
+		OnDrop:    func(n int) { drops2.Add(int64(n)) },
+	})
+	for i := 0; i < 6; i++ {
+		_ = bw2.Enqueue(ctx, metrics.MetricSnapshot{CollectedAt: time.Now()})
+	}
+	if bw2.DroppedCount() == 0 || drops2.Load() != bw2.DroppedCount() {
+		t.Fatalf("expected overflow drops recorded: count=%d cb=%d", bw2.DroppedCount(), drops2.Load())
+	}
+	// Close with failing write should keep the batch buffered so a retry Flush recovers it.
+	if err := bw2.Close(ctx); err == nil {
+		t.Fatalf("expected Close to return write error")
+	}
+	store2.fail.Store(false)
+	if err := bw2.Flush(ctx); err != nil {
+		t.Fatalf("retry Flush after Close error: %v", err)
+	}
+	if store2.writes.Load() == 0 {
+		t.Fatalf("expected Close failed batch to remain buffered for retry")
+	}
+}
