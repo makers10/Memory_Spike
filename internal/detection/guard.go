@@ -49,6 +49,7 @@ type guardTrack struct {
 	firstSeenAt  time.Time
 	samples      []uint64
 	emittedAlert bool
+	missingTicks int
 }
 
 // FalsePositiveGuard wraps a Detector with startup grace filtering, confident-baseline
@@ -168,14 +169,21 @@ func (g *FalsePositiveGuard) recordSnapshotObservations(snapshot metrics.MetricS
 			}
 			g.tracks[pid] = tr
 		}
+		tr.missingTicks = 0
 		tr.samples = append(tr.samples, val)
 		if len(tr.samples) > 16 {
-			tr.samples = tr.samples[len(tr.samples)-16:]
+			drop := len(tr.samples) - 16
+			copy(tr.samples, tr.samples[drop:])
+			tr.samples = tr.samples[:16]
 		}
 	}
 
-	for pid := range g.tracks {
-		if _, alive := seen[pid]; !alive {
+	for pid, tr := range g.tracks {
+		if _, alive := seen[pid]; alive {
+			continue
+		}
+		tr.missingTicks++
+		if tr.missingTicks >= defaultMissEvictLimit {
 			delete(g.tracks, pid)
 		}
 	}
@@ -183,6 +191,9 @@ func (g *FalsePositiveGuard) recordSnapshotObservations(snapshot metrics.MetricS
 
 func (g *FalsePositiveGuard) filterSignalLocked(sig *Signal, sys metrics.SystemResourceMetrics, now time.Time) bool {
 	tr := g.tracks[sig.Process.PID]
+	if tr != nil && !tr.identity.Matches(sig.Process) {
+		tr = nil
+	}
 
 	if sig.Recovered {
 		// Suppress recovery messages if the preceding alert was itself suppressed as noise.
@@ -215,8 +226,9 @@ func (g *FalsePositiveGuard) filterSignalLocked(sig *Signal, sys metrics.SystemR
 		return false
 	}
 
-	// 3. GC / cache-reclaim sawtooth filter: periodic drops mean memory is being freed, not leaked.
-	if tr != nil && hasSawtoothReclaim(tr.samples, g.cfg.SawtoothDropFraction) {
+	// 3. GC / cache-reclaim sawtooth filter: periodic drops back to non-rising troughs mean
+	// memory is being freed, not leaked. Never suppress under critical host memory pressure.
+	if !criticalPressure && tr != nil && hasSawtoothReclaim(tr.samples, g.cfg.SawtoothDropFraction) {
 		if sig.Classification == ClassPotentialLeak || sig.Classification == ClassContinuousGrowth {
 			g.stats.SawtoothDampened++
 			return false
@@ -252,12 +264,14 @@ func (g *FalsePositiveGuard) filterSignalLocked(sig *Signal, sys metrics.SystemR
 	return true
 }
 
-// hasSawtoothReclaim returns true when recent memory shows repeated meaningful drops (e.g., GC cycles).
+// hasSawtoothReclaim returns true when recent memory shows repeated meaningful drops
+// (e.g., GC cycles) whose troughs are not steadily climbing (distinguishes healthy GC from a climbing leak).
 func hasSawtoothReclaim(samples []uint64, dropFraction float64) bool {
 	if len(samples) < 4 {
 		return false
 	}
 	var peak uint64
+	var firstTrough, lastTrough uint64
 	reclaims := 0
 	for _, s := range samples {
 		if s > peak {
@@ -265,9 +279,20 @@ func hasSawtoothReclaim(samples []uint64, dropFraction float64) bool {
 			continue
 		}
 		if peak > 0 && float64(peak-s)/float64(peak) >= dropFraction {
+			if reclaims == 0 {
+				firstTrough = s
+			}
+			lastTrough = s
 			reclaims++
 			peak = s
 		}
 	}
-	return reclaims >= 2
+	if reclaims < 2 {
+		return false
+	}
+	// If troughs climbed materially (>15%), treat as a climbing leak rather than benign GC sawtooth.
+	if firstTrough > 0 && float64(lastTrough) > float64(firstTrough)*1.15 {
+		return false
+	}
+	return true
 }

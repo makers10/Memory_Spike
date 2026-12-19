@@ -3,6 +3,7 @@ package detection
 import (
 	"context"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -235,7 +236,9 @@ func (d *StatisticalDetector) evaluateProcessLocked(
 	}
 	st.history = append(st.history, samplePoint{at: ts, bytes: val})
 	if len(st.history) > maxHist {
-		st.history = st.history[len(st.history)-maxHist:]
+		drop := len(st.history) - maxHist
+		copy(st.history, st.history[drop:])
+		st.history = st.history[:maxHist]
 	}
 
 	ma := movingAverage(st.history, d.cfg.MovingAverageWindow)
@@ -263,8 +266,11 @@ func (d *StatisticalDetector) evaluateProcessLocked(
 	enterThresh := d.computeEnterThreshold(st, basePtr, prevEWMA)
 	exitThresh := enterThresh * (1.0 - d.cfg.HysteresisPercent/100.0)
 
-	// Gradual growth can still trigger anomaly tracking if slope + accumulated gain exceed noise floor.
+	// Gradual growth can still trigger anomaly tracking if slope + accumulated gain exceed noise floor
+	// and (when a confident baseline exists) current memory exceeds baseline P95.
+	aboveBaselineP95 := basePtr == nil || float64(val) > float64(basePtr.P95Bytes)
 	gradualGrowthTrigger := st.hasReference &&
+		aboveBaselineP95 &&
 		slopeBpm >= d.opts.MinGrowthSlopeBpm &&
 		monoRatio >= 0.70 &&
 		float64(val) >= st.refMean+float64(d.opts.MinNoiseFloorBytes)
@@ -293,8 +299,14 @@ func (d *StatisticalDetector) evaluateProcessLocked(
 				st.elevatedSince = time.Time{}
 				st.lastClass = ""
 				st.cooldownUntil = time.Time{}
-				// Refresh reference slowly on recovery.
-				st.refMean = ma
+				// Refresh reference mean and standard deviation on recovery.
+				recMean, recStd := meanStdDev(st.history)
+				if recMean > 0 {
+					st.refMean = recMean
+					st.refStdDev = recStd
+				} else {
+					st.refMean = ma
+				}
 				return Signal{
 					Process:           proc.Identity,
 					MetricKind:        proc.Memory.PrimaryKind,
@@ -394,7 +406,7 @@ func (d *StatisticalDetector) classifyAnomaly(
 	if !st.firstSeenAt.IsZero() && now.After(st.firstSeenAt) {
 		obsSpan = now.Sub(st.firstSeenAt)
 	}
-	leakSpanOK := d.opts.MinLeakObservation <= 0 || obsSpan >= d.opts.MinLeakObservation
+	leakSpanOK := d.opts.MinLeakObservation <= 0 || (obsSpan >= d.opts.MinLeakObservation && elevatedDur >= d.opts.MinLeakObservation)
 
 	if isGrowing && sustained && monoRatio >= 0.80 && leakSpanOK {
 		return ClassPotentialLeak
@@ -487,17 +499,29 @@ func growthMetrics(points []samplePoint) (slopeBytesPerMin float64, monotonicRat
 		return 0, 0
 	}
 
-	t0 := points[0].at
+	sorted := points
+	for i := 1; i < n; i++ {
+		if points[i].at.Before(points[i-1].at) {
+			sorted = make([]samplePoint, n)
+			copy(sorted, points)
+			sort.Slice(sorted, func(i, j int) bool {
+				return sorted[i].at.Before(sorted[j].at)
+			})
+			break
+		}
+	}
+
+	t0 := sorted[0].at
 	var sumX, sumY, sumXY, sumXX float64
 	var rises int
-	for i, p := range points {
+	for i, p := range sorted {
 		x := p.at.Sub(t0).Minutes()
 		y := float64(p.bytes)
 		sumX += x
 		sumY += y
 		sumXY += x * y
 		sumXX += x * x
-		if i > 0 && p.bytes > points[i-1].bytes {
+		if i > 0 && p.bytes > sorted[i-1].bytes {
 			rises++
 		}
 	}
