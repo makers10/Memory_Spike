@@ -39,6 +39,25 @@ func TestProcessIdentityMatchesProtectsAgainstPIDReuse(t *testing.T) {
 	if orig.Matches(reusedName) {
 		t.Fatalf("expected PID reuse with different name not to match")
 	}
+
+	// ENT-13: >292-year timestamp delta must not overflow int64 duration negation into true.
+	ancient := orig
+	ancient.StartTime = time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC)
+	if ancient.Matches(orig) || orig.Matches(ancient) {
+		t.Fatalf("expected >292-year start time delta not to match")
+	}
+
+	// Zero PID or empty Name must never match.
+	invalid := orig
+	invalid.PID = 0
+	if invalid.Matches(invalid) {
+		t.Fatalf("expected invalid PID 0 not to match")
+	}
+	emptyName := orig
+	emptyName.Name = ""
+	if emptyName.Matches(emptyName) {
+		t.Fatalf("expected empty Name not to match")
+	}
 }
 
 func TestProcessMemoryMetricsKeepsKindsDistinct(t *testing.T) {

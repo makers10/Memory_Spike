@@ -56,17 +56,16 @@ func (p ProcessIdentity) Validate() error {
 // Matches returns true only when PID, Name, and StartTime (within 1s tolerance for OS clock rounding)
 // refer to the same process instance, protecting against PID reuse.
 func (p ProcessIdentity) Matches(other ProcessIdentity) bool {
-	if p.PID != other.PID || p.Name != other.Name {
+	if p.PID <= 0 || p.Name == "" || p.PID != other.PID || p.Name != other.Name {
 		return false
 	}
 	if p.StartTime.IsZero() || other.StartTime.IsZero() {
 		return false
 	}
-	diff := p.StartTime.Sub(other.StartTime)
-	if diff < 0 {
-		diff = -diff
+	if p.StartTime.After(other.StartTime) {
+		return p.StartTime.Sub(other.StartTime) <= time.Second
 	}
-	return diff <= time.Second
+	return other.StartTime.Sub(p.StartTime) <= time.Second
 }
 
 // SystemMemoryMetrics captures host-level physical, cached, and swap memory measurements.
