@@ -114,7 +114,7 @@ func (g *SafeGateway) Propose(ctx context.Context, proposal ActionProposal) erro
 	}
 	g.mu.Unlock()
 
-	g.writeAudit(ctx, audit.Record{
+	if err := g.writeAudit(ctx, audit.Record{
 		Timestamp:  now,
 		Type:       audit.EventProposalCreated,
 		Actor:      "memguard",
@@ -125,7 +125,12 @@ func (g *SafeGateway) Propose(ctx context.Context, proposal ActionProposal) erro
 			"action_kind": proposal.ActionKind,
 			"read_only":   fmt.Sprintf("%t", proposal.ReadOnly),
 		},
-	})
+	}); err != nil {
+		g.mu.Lock()
+		delete(g.proposals, proposal.ProposalID)
+		g.mu.Unlock()
+		return fmt.Errorf("audit proposal failed: %w", err)
+	}
 	return nil
 }
 
@@ -160,7 +165,7 @@ func (g *SafeGateway) Decide(ctx context.Context, decision ApprovalDecision) err
 		entry.status = StatusExpired
 		prop := entry.proposal
 		g.mu.Unlock()
-		g.writeAudit(ctx, audit.Record{
+		_ = g.writeAudit(ctx, audit.Record{
 			Timestamp:  now,
 			Type:       audit.EventActionStaleDenied,
 			Actor:      decision.ApprovedBy,
@@ -184,14 +189,20 @@ func (g *SafeGateway) Decide(ctx context.Context, decision ApprovalDecision) err
 	case StatusDismissed:
 		evtType = audit.EventIncidentDismissed
 	}
-	g.writeAudit(ctx, audit.Record{
+	if err := g.writeAudit(ctx, audit.Record{
 		Timestamp:  now,
 		Type:       evtType,
 		Actor:      decision.ApprovedBy,
 		IncidentID: prop.IncidentID,
 		ProposalID: prop.ProposalID,
 		Summary:    fmt.Sprintf("Operator %s marked proposal %s (%s)", decision.ApprovedBy, decision.Status, decision.Reason),
-	})
+	}); err != nil {
+		g.mu.Lock()
+		entry.status = StatusPending
+		entry.decision = nil
+		g.mu.Unlock()
+		return fmt.Errorf("audit decision failed: %w", err)
+	}
 	return nil
 }
 
@@ -228,7 +239,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		prop := entry.proposal
 		actor := entry.decision.ApprovedBy
 		g.mu.Unlock()
-		g.writeAudit(ctx, audit.Record{
+		_ = g.writeAudit(ctx, audit.Record{
 			Timestamp:  now,
 			Type:       audit.EventActionStaleDenied,
 			Actor:      actor,
@@ -249,17 +260,44 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 	actor := entry.decision.ApprovedBy
 
 	if !prop.ReadOnly && g.cfg.Mode == config.ModeReadOnly {
+		entry.status = StatusFailed
 		g.mu.Unlock()
+		_ = g.writeAudit(ctx, audit.Record{
+			Timestamp:  now,
+			Type:       audit.EventActionExecuted,
+			Actor:      actor,
+			IncidentID: prop.IncidentID,
+			ProposalID: prop.ProposalID,
+			Summary:    fmt.Sprintf("Execution denied: %s", ErrReadOnlyMode),
+		})
 		return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ErrorMessage: ErrReadOnlyMode.Error(), ExecutedAt: now}, ErrReadOnlyMode
 	}
 	if (prop.ActionKind == "terminate_process" || prop.ActionKind == "kill_process") && !g.cfg.AllowProcessTermination {
+		entry.status = StatusFailed
 		g.mu.Unlock()
+		_ = g.writeAudit(ctx, audit.Record{
+			Timestamp:  now,
+			Type:       audit.EventActionExecuted,
+			Actor:      actor,
+			IncidentID: prop.IncidentID,
+			ProposalID: prop.ProposalID,
+			Summary:    fmt.Sprintf("Execution denied: %s", ErrTerminationDisabled),
+		})
 		return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ErrorMessage: ErrTerminationDisabled.Error(), ExecutedAt: now}, ErrTerminationDisabled
 	}
 
 	exec, hasExec := g.executors[prop.ActionKind]
 	if !hasExec {
+		entry.status = StatusFailed
 		g.mu.Unlock()
+		_ = g.writeAudit(ctx, audit.Record{
+			Timestamp:  now,
+			Type:       audit.EventActionExecuted,
+			Actor:      actor,
+			IncidentID: prop.IncidentID,
+			ProposalID: prop.ProposalID,
+			Summary:    fmt.Sprintf("Execution denied: %s", ErrUnsupportedAction),
+		})
 		return ExecutionResult{ProposalID: proposalID, Status: StatusFailed, ErrorMessage: ErrUnsupportedAction.Error(), ExecutedAt: now}, ErrUnsupportedAction
 	}
 	entry.executing = true
@@ -284,7 +322,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 			g.mu.Lock()
 			entry.status = StatusFailed
 			g.mu.Unlock()
-			g.writeAudit(ctx, audit.Record{
+			_ = g.writeAudit(ctx, audit.Record{
 				Timestamp:  now,
 				Type:       audit.EventPIDMismatchDenied,
 				Actor:      actor,
@@ -301,6 +339,29 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 			}, ErrPIDIdentityMismatch
 		}
 		identityVerified = true
+	}
+
+	// Re-check approval TTL after live identity verification to prevent stale TOCTOU execution.
+	if postCheckNow := g.nowFn(); !postCheckNow.Before(prop.ExpiresAt) {
+		g.mu.Lock()
+		entry.status = StatusExpired
+		g.mu.Unlock()
+		_ = g.writeAudit(ctx, audit.Record{
+			Timestamp:  postCheckNow,
+			Type:       audit.EventActionStaleDenied,
+			Actor:      actor,
+			IncidentID: prop.IncidentID,
+			ProposalID: prop.ProposalID,
+			Summary:    "Execution rejected because approval TTL expired during identity verification",
+		})
+		return ExecutionResult{
+			ProposalID:       proposalID,
+			Status:           StatusExpired,
+			IdentityVerified: identityVerified,
+			StaleRejected:    true,
+			ErrorMessage:     ErrApprovalStale.Error(),
+			ExecutedAt:       postCheckNow,
+		}, ErrApprovalStale
 	}
 
 	outSummary, execErr := exec.Execute(ctx, prop)
@@ -320,7 +381,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 	if execErr != nil {
 		errMsg = execErr.Error()
 	}
-	g.writeAudit(ctx, audit.Record{
+	auditErr := g.writeAudit(context.WithoutCancel(ctx), audit.Record{
 		Timestamp:  now,
 		Type:       audit.EventActionExecuted,
 		Actor:      actor,
@@ -328,6 +389,16 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		ProposalID: prop.ProposalID,
 		Summary:    fmt.Sprintf("Action %s finished with status=%s: %s", prop.ActionKind, finalStatus, outSummary),
 	})
+	retErr := execErr
+	if auditErr != nil {
+		auditErr = fmt.Errorf("audit execution failed: %w", auditErr)
+		if retErr != nil {
+			retErr = errors.Join(retErr, auditErr)
+		} else {
+			retErr = auditErr
+		}
+		errMsg = retErr.Error()
+	}
 
 	return ExecutionResult{
 		ProposalID:       proposalID,
@@ -336,7 +407,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		OutputSummary:    outSummary,
 		ErrorMessage:     errMsg,
 		ExecutedAt:       now,
-	}, execErr
+	}, retErr
 }
 
 // ListPending returns all non-expired pending proposals ordered by CreatedAt ascending.
@@ -396,7 +467,7 @@ func (g *SafeGateway) evictOldestProposalLocked(now time.Time) {
 		if entry.executing {
 			continue
 		}
-		inactive := entry.status != StatusPending || !now.Before(entry.proposal.ExpiresAt)
+		inactive := (entry.status != StatusPending && entry.status != StatusApproved) || !now.Before(entry.proposal.ExpiresAt)
 		if !found || (inactive && !victimInactive) || (inactive == victimInactive && entry.proposal.CreatedAt.Before(victimTime)) {
 			victimID = id
 			victimTime = entry.proposal.CreatedAt
@@ -409,9 +480,11 @@ func (g *SafeGateway) evictOldestProposalLocked(now time.Time) {
 	}
 }
 
-func (g *SafeGateway) writeAudit(ctx context.Context, rec audit.Record) {
+func (g *SafeGateway) writeAudit(ctx context.Context, rec audit.Record) error {
 	if g.auditLog == nil {
-		return
+		return nil
 	}
-	_ = g.auditLog.Record(ctx, rec)
+	aCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return g.auditLog.Record(aCtx, rec)
 }
