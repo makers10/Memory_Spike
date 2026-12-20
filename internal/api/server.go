@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +26,7 @@ import (
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
+	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/prediction"
 	"github.com/memory-spike/memguard/internal/storage"
@@ -108,6 +112,13 @@ func (s *LocalServer) ListenAddress() string {
 
 // Start binds the configured local address and serves HTTP requests until Shutdown or ctx cancel.
 func (s *LocalServer) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.srv != nil {
+		s.mu.Unlock()
+		return errors.New("local api server already started")
+	}
+	s.mu.Unlock()
+
 	ln, err := net.Listen("tcp", s.deps.Config.API.ListenAddress)
 	if err != nil {
 		return fmt.Errorf("listen %q: %w", s.deps.Config.API.ListenAddress, err)
@@ -120,12 +131,18 @@ func (s *LocalServer) Start(ctx context.Context) error {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	s.mu.Lock()
 	s.srv = srv
 	s.listenAddr = ln.Addr().String()
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.srv = nil
+		s.mu.Unlock()
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -167,6 +184,7 @@ func (s *LocalServer) buildRouter() http.Handler {
 	mux.Handle("GET /api/v1/incidents", s.requireAuth(http.HandlerFunc(s.handleListIncidents)))
 	mux.Handle("GET /api/v1/approvals", s.requireAuth(http.HandlerFunc(s.handleListApprovals)))
 	mux.Handle("GET /api/v1/audit", s.requireAuth(http.HandlerFunc(s.handleListAudit)))
+	mux.Handle("GET /api/v1/audit/verify", s.requireAuth(http.HandlerFunc(s.handleVerifyAudit)))
 
 	mux.Handle("POST /api/v1/alerts/{id}/dismiss", s.requireAuth(s.requireMutable(http.HandlerFunc(s.handleDismissAlert))))
 	mux.Handle("POST /api/v1/approvals/{id}/decide", s.requireAuth(s.requireMutable(http.HandlerFunc(s.handleDecideApproval))))
@@ -181,8 +199,10 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -224,13 +244,16 @@ func (s *LocalServer) requireAuth(next http.Handler) http.Handler {
 
 func authClientKey(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
-	if err == nil && host != "" {
-		return host
+	if err != nil || host == "" {
+		host = remoteAddr
 	}
-	if remoteAddr == "" {
+	if host == "" {
 		return "unknown"
 	}
-	return remoteAddr
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		return addr.Unmap().String()
+	}
+	return host
 }
 
 func (s *LocalServer) isAuthRateLimited(key string) bool {
@@ -252,11 +275,24 @@ func (s *LocalServer) recordAuthFailure(key, path string) {
 	s.authMu.Lock()
 	if _, ok := s.authFails[key]; !ok && len(s.authFails) >= maxTrackedAuthIPs {
 		for k, times := range s.authFails {
-			if len(pruneOldTimes(times, cutoff)) == 0 || len(s.authFails) >= maxTrackedAuthIPs {
+			if len(pruneOldTimes(times, cutoff)) == 0 {
 				delete(s.authFails, k)
-				if len(s.authFails) < maxTrackedAuthIPs {
-					break
+			}
+		}
+		if len(s.authFails) >= maxTrackedAuthIPs {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, times := range s.authFails {
+				t := times[len(times)-1]
+				if first || t.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = t
+					first = false
 				}
+			}
+			if !first {
+				delete(s.authFails, oldestKey)
 			}
 		}
 	}
@@ -369,6 +405,9 @@ func (s *LocalServer) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	if items == nil {
+		items = []alerting.Alert{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -378,12 +417,19 @@ func (s *LocalServer) handleListIncidents(w http.ResponseWriter, r *http.Request
 		return
 	}
 	includeDismissed := r.URL.Query().Get("include_dismissed") == "true"
-	limit := parseLimit(r.URL.Query().Get("limit"), 50)
+	limit, err := parseLimitStrict(r.URL.Query().Get("limit"), 50)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	items, err := s.deps.IncidentStore.ListIncidents(r.Context(), includeDismissed, limit)
 	if err != nil {
 		s.logger.Error("list incidents failed", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
+	}
+	if items == nil {
+		items = []investigation.Report{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -422,14 +468,43 @@ func (s *LocalServer) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 		return
 	}
-	limit := parseLimit(r.URL.Query().Get("limit"), 100)
+	limit, err := parseLimitStrict(r.URL.Query().Get("limit"), 100)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	items, err := s.deps.AuditLogger.Query(r.Context(), time.Time{}, limit)
 	if err != nil {
 		s.logger.Error("query audit log failed", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+	if items == nil {
+		items = []audit.Record{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+type auditIntegrityVerifier interface {
+	VerifyIntegrity(ctx context.Context) error
+}
+
+func (s *LocalServer) handleVerifyAudit(w http.ResponseWriter, r *http.Request) {
+	if s.deps.AuditLogger == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "audit logger unavailable")
+		return
+	}
+	verifier, ok := s.deps.AuditLogger.(auditIntegrityVerifier)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "audit integrity verification not supported")
+		return
+	}
+	if err := verifier.VerifyIntegrity(r.Context()); err != nil {
+		s.logger.Error("audit integrity check failed", "error", err)
+		writeJSON(w, http.StatusConflict, map[string]any{"valid": false, "error": "audit integrity verification failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"valid": true})
 }
 
 type dismissRequest struct {
@@ -447,12 +522,18 @@ func (s *LocalServer) handleDismissAlert(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Reason) == "" {
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
 		writeJSONError(w, http.StatusBadRequest, "reason is required")
 		return
 	}
-	if err := s.deps.AlertManager.Dismiss(r.Context(), id, req.Reason); err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
+	if err := s.deps.AlertManager.Dismiss(r.Context(), id, reason); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeJSONError(w, http.StatusNotFound, "alert not found")
+			return
+		}
+		s.logger.Error("dismiss alert failed", "alert_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"dismissed": id})
@@ -475,7 +556,8 @@ func (s *LocalServer) handleDecideApproval(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.ApprovedBy) == "" {
+	approvedBy := strings.TrimSpace(req.ApprovedBy)
+	if approvedBy == "" {
 		writeJSONError(w, http.StatusBadRequest, "approved_by is required")
 		return
 	}
@@ -486,11 +568,19 @@ func (s *LocalServer) handleDecideApproval(w http.ResponseWriter, r *http.Reques
 	err := s.deps.Gateway.Decide(r.Context(), approval.ApprovalDecision{
 		ProposalID: id,
 		Status:     req.Status,
-		ApprovedBy: req.ApprovedBy,
-		Reason:     req.Reason,
+		ApprovedBy: approvedBy,
+		Reason:     strings.TrimSpace(req.Reason),
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusConflict, err.Error())
+		switch {
+		case errors.Is(err, approval.ErrProposalNotFound):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, approval.ErrAlreadyFinalized), errors.Is(err, approval.ErrApprovalStale):
+			writeJSONError(w, http.StatusConflict, err.Error())
+		default:
+			s.logger.Error("decide approval failed", "proposal_id", id, "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"proposal_id": id, "status": req.Status})
@@ -505,21 +595,47 @@ func (s *LocalServer) handleExecuteApproval(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Body != nil {
-		var req executeRequest
-		if err := decodeJSONStrict(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+		if err := ensureJSONContentType(r); err != nil {
+			writeJSONError(w, http.StatusUnsupportedMediaType, err.Error())
 			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 {
+			if bytes.Equal(trimmed, []byte("null")) {
+				writeJSONError(w, http.StatusBadRequest, "null json payload is not allowed")
+				return
+			}
+			var req executeRequest
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json payload: %v", err))
+				return
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				writeJSONError(w, http.StatusBadRequest, "unexpected trailing json content")
+				return
+			}
 		}
 	}
 	res, err := s.deps.Gateway.ExecuteApproved(r.Context(), id)
 	if err != nil {
-		status := http.StatusConflict
-		if errors.Is(err, approval.ErrReadOnlyMode) || errors.Is(err, approval.ErrTerminationDisabled) {
-			status = http.StatusForbidden
-		} else if errors.Is(err, approval.ErrProposalNotFound) {
-			status = http.StatusNotFound
+		switch {
+		case errors.Is(err, approval.ErrReadOnlyMode), errors.Is(err, approval.ErrTerminationDisabled), errors.Is(err, approval.ErrUnsupportedAction):
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "result": res})
+		case errors.Is(err, approval.ErrProposalNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "result": res})
+		case errors.Is(err, approval.ErrAlreadyFinalized), errors.Is(err, approval.ErrApprovalRequired), errors.Is(err, approval.ErrApprovalStale), errors.Is(err, approval.ErrPIDIdentityMismatch):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "result": res})
+		default:
+			s.logger.Error("execute approved action failed", "proposal_id", id, "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal server error", "result": res})
 		}
-		writeJSON(w, status, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -536,7 +652,8 @@ func (s *LocalServer) handleDeleteHistory(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !req.Confirm || strings.TrimSpace(req.Actor) == "" {
+	actor := strings.TrimSpace(req.Actor)
+	if !req.Confirm || actor == "" {
 		writeJSONError(w, http.StatusBadRequest, "confirm=true and non-empty actor are required")
 		return
 	}
@@ -550,46 +667,73 @@ func (s *LocalServer) handleDeleteHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.deps.AuditLogger != nil {
-		_ = s.deps.AuditLogger.Record(r.Context(), audit.Record{
+		if aErr := s.deps.AuditLogger.Record(context.WithoutCancel(r.Context()), audit.Record{
 			Type:    audit.EventHistoryDeleted,
-			Actor:   req.Actor,
+			Actor:   actor,
 			Summary: "Operator deleted stored metrics, baselines, and incident history",
-		})
+		}); aErr != nil {
+			s.logger.Error("record history deleted audit event failed", "error", aErr)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+func ensureJSONContentType(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return nil
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil || mt != "application/json" {
+		return errors.New("content-type must be application/json")
+	}
+	return nil
+}
+
 func decodeJSONStrict(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("request body is required")
+	}
+	if err := ensureJSONContentType(r); err != nil {
+		return err
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid json payload: %w", err)
 	}
-	if dec.More() {
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return errors.New("unexpected trailing json content")
 	}
 	return nil
 }
 
-func parseLimit(raw string, def int) int {
+func parseLimitStrict(raw string, def int) (int, error) {
 	if raw == "" {
-		return def
+		return def, nil
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil || v <= 0 {
-		return def
+		return 0, errors.New("limit must be a positive integer")
 	}
 	if v > 500 {
-		return 500
+		return 500, nil
 	}
-	return v
+	return v, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(payload); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("{\"error\":\"internal server error\"}\n"))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = buf.WriteTo(w)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
