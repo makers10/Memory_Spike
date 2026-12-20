@@ -29,10 +29,14 @@
   - Replaced `window.prompt`/`window.confirm` with accessible `<dialog>`, added skip link, `aria-labelledby`, per-button `aria-label`s, `Enter` submit, JSON error parsing, `AbortController`/in-flight guard, KPI reset on errors/empty snapshot, auto-refresh pause on `401`/`403`/`429`/`5xx`/network error, raised border contrast (`#64748b`), and styled placeholders (`b508249`).
   - Added `permissions: contents: read`, `concurrency`, `timeout-minutes`, `go-version-file: go.mod`, `go mod verify`, Linux `verify.sh` parity, PowerShell `try/finally` env restoration, and `.gitattributes` LF rules for `*.json`/`*.js`/`*.css`/`*.html` (`9cbe5e8`).
 
+### Added / Hardened (Follow-up)
+- **Windows Owner-Only ACLs (`internal/fssec`):** Replaced bare `os.Chmod(0o600)` calls with `fssec.RestrictOwnerOnly` (`0600` on Unix; protected NTFS DACL granting full access only to current user SID and Local SYSTEM on Windows via `golang.org/x/sys/windows`, promoted to direct dep in `go.mod`) across SQLite DB/WAL/SHM, audit logs, and ephemeral `api.token` (`c7faac4`).
+- **Supply-Chain Pinning (`.github/workflows/ci.yml`, `.github/dependabot.yml`):** Pinned `actions/checkout` (`11d5960a326750d5838078e36cf38b85af677262` / `v4`) and `actions/setup-go` (`40f1582b2485089dde7abd97c1529aa768e1baff` / `v5`) to verified commit SHAs and added weekly Dependabot updates for `gomod` and `github-actions` (`b7db138`).
+- **Polish (`internal/approval`, `internal/process`, `internal/storage`):** Trimmed proposal/decision fields, recorded post-exec `ExecutedAt`, clarified `SelfFilter` doc comment, and added oldest-baseline fallback pruning in `EnforceMaxSize` (`1dac0da`).
+- **Docs (`SECURITY.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md`, `scripts/README.md`, `migrations/README.md`, `web/dashboard/README.md`):** Updated stale Phase 0/1/4/9 notes, added ADR-006, and added `SECURITY.md`.
+
 ### Known Deferred Items
-- Windows NTFS owner-only DACL enforcement beyond POSIX `0600` (Go's `os.Chmod` does not tighten NTFS DACLs).
-- Built-in TLS listener for non-loopback API binding (config rejects non-loopback `api.listen_address` while HTTP-only).
-- Pinning GitHub Actions (`actions/checkout`, `actions/setup-go`) to exact commit SHAs.
+- Optional built-in TLS listener for non-loopback API binding (config rejects non-loopback `api.listen_address` while HTTP-only).
 
 ## [1.0.8] - 2026-12-18
 ### Fixed

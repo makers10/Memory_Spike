@@ -13,7 +13,7 @@
 ## ADR-003: Zero Third-Party Dependencies in Phase 0 Foundation
 - **Context:** Phase 0 defines repository structure, interfaces, models, configuration validation, and test harness contracts prior to Phase 1 collector/SQLite implementation.
 - **Decision:** Keep Phase 0 pure Go standard library (`encoding/json`, `net`, `testing`, `time`) so models, interfaces, and mock contracts compile and pass `go vet` / `go test` immediately. Add `gopsutil`, SQLite driver, structured logging (`slog` stdlib + optional handler), and `testify` cleanly when entering Phases 1 & 4.
-- **Status:** Accepted (Phase 0).
+- **Status:** Superseded by Phases 1 & 4 (now uses `gopsutil/v4`, `modernc.org/sqlite`, and `golang.org/x/sys`).
 
 ## ADR-004: Read-Only, Local-First, Privacy-First Defaults
 - **Context:** Autonomous process termination or silent telemetry creates high operational and privacy risks.
@@ -22,5 +22,10 @@
 
 ## ADR-005: Pure-Go Embedded SQLite (`modernc.org/sqlite`)
 - **Context:** Requiring an external SQL server, `sqlite3` CLI, or C compiler (`gcc`/CGO) adds friction on user workstations and complicates cross-platform builds.
-- **Decision:** Use `modernc.org/sqlite` (pure Go, `CGO_ENABLED=0`) via Go's standard `database/sql` interface with embedded SQL migrations (`migrations/`), WAL journaling, `0600` file permissions, and single-writer connection serialization (`SetMaxOpenConns(1)`).
+- **Decision:** Use `modernc.org/sqlite` (pure Go, `CGO_ENABLED=0`) via Go's standard `database/sql` interface with embedded SQL migrations (`migrations/`), WAL journaling, `0600` / owner-only ACL file permissions, `secure_delete = ON`, and single-writer connection serialization (`SetMaxOpenConns(1)`).
 - **Status:** Accepted (Phase 4).
+
+## ADR-006: Cross-Platform Owner-Only File ACLs (`internal/fssec`)
+- **Context:** Go's `os.Chmod(0o600)` does not restrict Windows NTFS DACLs on sensitive local files (SQLite DB/WAL/SHM, append-only audit logs, ephemeral `api.token`).
+- **Decision:** Centralize permission enforcement in `internal/fssec`: `os.Chmod(path, 0o600)` on Unix, and a protected NTFS DACL granting full access only to the current user SID and Local SYSTEM (`D:P(A;;FA;;;<sid>)(A;;FA;;;SY)`) on Windows via `golang.org/x/sys/windows`.
+- **Status:** Accepted (Post-Audit Hardening).

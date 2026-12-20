@@ -34,7 +34,9 @@
 - [x] Metrics, detection, guard, baseline, alerting, analyzer, investigator, predictor, recommendation fixes (`e5e98ce`, `deccc3d`, `a9a437f`, `ddcb134`)
 - [x] API headers, strict JSON, rate-limit normalization, audit verify endpoint (`215b004`)
 - [x] CI least-privilege permissions, concurrency, module verify, script parity, `.gitattributes` (`9cbe5e8`)
-- [x] Verified `gofmt -l .`, `go vet -p 1 ./...`, `go test -p 1 -count=1 ./...`, and GitHub Actions Linux `-race` + Windows CI green on `026fe6e`
-- [ ] Deferred: Windows NTFS owner-only DACL helper beyond `0600`
-- [ ] Deferred: Optional TLS listener if non-loopback API binding is ever needed
-- [ ] Deferred: Pin GitHub Actions (`checkout`, `setup-go`) to exact commit SHAs
+- [x] Verified `gofmt -l .`, `go vet -p 1 ./...`, `go test -p 1 -count=1 ./...`, and GitHub Actions Linux `-race` + Windows CI green (`026fe6e`–`0f96989`)
+- [x] Windows NTFS owner-only DACL helper (`internal/fssec`) wired into SQLite, audit log, and `api.token` (`c7faac4`)
+- [x] Pin GitHub Actions (`checkout`, `setup-go`) to exact verified commit SHAs and add `.github/dependabot.yml` (`b7db138`)
+- [x] Trim approval fields, clarify `SelfFilter` doc, prune oldest baselines as fallback (`1dac0da`)
+- [x] Update stale docs (`ROADMAP.md`, `DECISIONS.md`, READMEs) and add `SECURITY.md`
+- [ ] Optional future work: Built-in TLS listener if non-loopback API binding is ever required (currently rejected in config)
