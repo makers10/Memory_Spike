@@ -369,15 +369,20 @@ func Run(
 		"sampling_interval", cfg.Agent.SamplingInterval.String(),
 	)
 
+	if aiClient != nil {
+		aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
+	}
 	if err := sched.Start(ctx); err != nil {
+		if aiDispatcher != nil {
+			aiStopCtx, aiStopCancel := context.WithTimeout(context.Background(), cfg.Agent.ShutdownTimeout)
+			aiDispatcher.Close(aiStopCtx)
+			aiStopCancel()
+		}
 		if apiCancel != nil {
 			apiCancel()
 			apiWG.Wait()
 		}
 		return err
-	}
-	if aiClient != nil {
-		aiDispatcher = newAIAdvisoryDispatcher(ctx, aiClient, logger, serviceName)
 	}
 
 	var apiStartErr error
