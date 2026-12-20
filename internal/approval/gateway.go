@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,6 +79,11 @@ func (g *SafeGateway) Propose(ctx context.Context, proposal ActionProposal) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	proposal.ProposalID = strings.TrimSpace(proposal.ProposalID)
+	proposal.ActionKind = strings.TrimSpace(proposal.ActionKind)
+	proposal.Summary = strings.TrimSpace(proposal.Summary)
+	proposal.ExpectedImpact = strings.TrimSpace(proposal.ExpectedImpact)
+	proposal.PossibleRisks = strings.TrimSpace(proposal.PossibleRisks)
 	if proposal.ProposalID == "" {
 		return errors.New("proposal_id must be non-empty")
 	}
@@ -139,6 +145,9 @@ func (g *SafeGateway) Decide(ctx context.Context, decision ApprovalDecision) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	decision.ProposalID = strings.TrimSpace(decision.ProposalID)
+	decision.ApprovedBy = strings.TrimSpace(decision.ApprovedBy)
+	decision.Reason = strings.TrimSpace(decision.Reason)
 	if decision.ProposalID == "" || decision.ApprovedBy == "" {
 		return errors.New("decision requires proposal_id and approved_by")
 	}
@@ -365,6 +374,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 	}
 
 	outSummary, execErr := exec.Execute(ctx, prop)
+	executedAt := g.nowFn()
 	if errors.Is(execErr, ErrPIDIdentityMismatch) {
 		identityVerified = false
 	}
@@ -382,7 +392,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		errMsg = execErr.Error()
 	}
 	auditErr := g.writeAudit(context.WithoutCancel(ctx), audit.Record{
-		Timestamp:  now,
+		Timestamp:  executedAt,
 		Type:       audit.EventActionExecuted,
 		Actor:      actor,
 		IncidentID: prop.IncidentID,
@@ -406,7 +416,7 @@ func (g *SafeGateway) ExecuteApproved(ctx context.Context, proposalID string) (E
 		IdentityVerified: identityVerified,
 		OutputSummary:    outSummary,
 		ErrorMessage:     errMsg,
-		ExecutedAt:       now,
+		ExecutedAt:       executedAt,
 	}, retErr
 }
 

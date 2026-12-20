@@ -25,7 +25,7 @@ type AppGrouper interface {
 	ResolveAppKey(identity metrics.ProcessIdentity) string
 }
 
-// SelfFilter excludes MemGuard's own PID/process tree from incident detection.
+// SelfFilter excludes MemGuard's own PID (or process tree when supported) from incident detection.
 type SelfFilter interface {
 	IsSelf(identity metrics.ProcessIdentity) bool
 }

@@ -657,7 +657,19 @@ func (s *SQLiteStore) EnforceMaxSize(ctx context.Context, maxBytes int64) (int64
 		}
 		totalDeleted += passDeleted
 		if passDeleted == 0 {
-			break
+			// Fall back to trimming oldest baselines only after telemetry/incident tables are empty.
+			res, err := s.db.ExecContext(ctx, `DELETE FROM baselines WHERE rowid IN (SELECT rowid FROM baselines ORDER BY updated_at_ns ASC LIMIT 100)`)
+			if err != nil {
+				return totalDeleted, fmt.Errorf("enforce max size prune baselines: %w", err)
+			}
+			n, rErr := res.RowsAffected()
+			if rErr != nil {
+				return totalDeleted, fmt.Errorf("enforce max size baseline rows affected: %w", rErr)
+			}
+			if n == 0 {
+				break
+			}
+			totalDeleted += n
 		}
 	}
 	if totalDeleted > 0 {
