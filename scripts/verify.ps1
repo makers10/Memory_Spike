@@ -18,18 +18,37 @@ go test -count=1 ./...
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Verifying cross-platform builds (linux, windows, darwin)..."
-$env:GOOS = "linux"; $env:GOARCH = "amd64"
-go vet ./...
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-go build ./...
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$env:GOOS = "windows"
-go build ./...
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$env:GOOS = "darwin"
-go build ./...
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Remove-Item Env:GOOS -ErrorAction SilentlyContinue
-Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
+$origGOOS = $env:GOOS
+$origGOARCH = $env:GOARCH
+try {
+    $env:GOOS = "linux"; $env:GOARCH = "amd64"
+    go vet ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    go build ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $env:GOOS = "windows"
+    go vet ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    go build ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $env:GOOS = "darwin"
+    go vet ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    go build ./...
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    if ($null -eq $origGOOS) {
+        Remove-Item Env:GOOS -ErrorAction SilentlyContinue
+    } else {
+        $env:GOOS = $origGOOS
+    }
+    if ($null -eq $origGOARCH) {
+        Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
+    } else {
+        $env:GOARCH = $origGOARCH
+    }
+}
 
 Write-Host "All verification checks passed."

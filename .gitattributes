@@ -7,4 +7,8 @@
 *.yaml text eol=lf
 *.md text eol=lf
 *.sql text eol=lf
+*.json text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
 *.ps1 text eol=crlf
