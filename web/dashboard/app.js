@@ -4,8 +4,20 @@ const autoRefreshEl = document.getElementById('autoRefresh');
 const deleteHistoryBtn = document.getElementById('deleteHistoryBtn');
 const statusBanner = document.getElementById('statusBanner');
 
+const actionDialog = document.getElementById('actionDialog');
+const dialogForm = document.getElementById('dialogForm');
+const dialogTitle = document.getElementById('dialogTitle');
+const dialogMessage = document.getElementById('dialogMessage');
+const dialogInputWrap = document.getElementById('dialogInputWrap');
+const dialogInputLabel = document.getElementById('dialogInputLabel');
+const dialogInput = document.getElementById('dialogInput');
+const dialogCancelBtn = document.getElementById('dialogCancelBtn');
+
 let isReadOnlyAPI = true;
 let autoTimer = null;
+let refreshInFlight = false;
+let activeController = null;
+let dialogResolve = null;
 
 async function api(path, opts = {}) {
   const token = tokEl.value.trim();
@@ -15,7 +27,19 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, Object.assign({}, opts, { headers }));
   if (!res.ok) {
-    throw new Error(res.status + ' ' + (await res.text()));
+    const raw = await res.text();
+    let detail = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.error === 'string') {
+        detail = parsed.error;
+      }
+    } catch (_) {
+      // keep raw text fallback
+    }
+    const err = new Error(res.status + ' ' + detail);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -40,18 +64,102 @@ function esc(s) {
 function setBanner(msg, isError = false) {
   if (!msg) {
     statusBanner.textContent = '';
+    statusBanner.setAttribute('role', 'status');
     statusBanner.className = 'status-banner hidden';
     return;
   }
   statusBanner.textContent = msg;
+  statusBanner.setAttribute('role', isError ? 'alert' : 'status');
   statusBanner.className = isError ? 'status-banner error' : 'status-banner';
 }
 
-function createActionButton(label, cls, onClick) {
+function resetSnapshotKPIs() {
+  document.getElementById('ramPct').textContent = '--';
+  document.getElementById('ramDetail').textContent = '--';
+  document.getElementById('swapVal').textContent = '--';
+  document.getElementById('cpuVal').textContent = 'CPU: --';
+  document.getElementById('procCount').textContent = '--';
+}
+
+function resetAllPanels() {
+  isReadOnlyAPI = true;
+  deleteHistoryBtn.disabled = true;
+  document.getElementById('modeBadge').textContent = 'mode: --';
+  document.getElementById('selfMem').textContent = '--';
+  document.getElementById('selfHealth').textContent = 'Health: --';
+  document.getElementById('alertCount').textContent = 'Active Alerts: --';
+  document.getElementById('predEval').textContent = '--';
+  document.getElementById('predErrDetail').textContent = 'Mean abs err: --';
+  resetSnapshotKPIs();
+  document.getElementById('alertsBox').textContent = '--';
+  document.getElementById('approvalsBox').textContent = '--';
+  document.getElementById('auditBox').textContent = '--';
+}
+
+function pauseAutoRefresh() {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+  }
+  autoRefreshEl.checked = false;
+}
+
+function openDialog({ title, message, inputLabel = '', defaultValue = '' }) {
+  return new Promise(resolve => {
+    if (dialogResolve) {
+      dialogResolve(null);
+      dialogResolve = null;
+    }
+    dialogTitle.textContent = title;
+    dialogMessage.textContent = message;
+    if (inputLabel) {
+      dialogInputLabel.textContent = inputLabel;
+      dialogInput.value = defaultValue;
+      dialogInputWrap.classList.remove('hidden');
+    } else {
+      dialogInput.value = '';
+      dialogInputWrap.classList.add('hidden');
+    }
+    dialogResolve = resolve;
+    actionDialog.showModal();
+    if (inputLabel) {
+      dialogInput.focus();
+    }
+  });
+}
+
+dialogCancelBtn.addEventListener('click', () => {
+  actionDialog.close('cancel');
+});
+
+dialogForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const hasInput = !dialogInputWrap.classList.contains('hidden');
+  const val = hasInput ? dialogInput.value.trim() : true;
+  const r = dialogResolve;
+  dialogResolve = null;
+  actionDialog.close('confirm');
+  if (r) {
+    r(val || null);
+  }
+});
+
+actionDialog.addEventListener('close', () => {
+  if (dialogResolve) {
+    const r = dialogResolve;
+    dialogResolve = null;
+    r(null);
+  }
+});
+
+function createActionButton(label, cls, ariaLabel, onClick) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = cls;
   btn.textContent = label;
+  if (ariaLabel) {
+    btn.setAttribute('aria-label', ariaLabel);
+  }
   btn.disabled = isReadOnlyAPI;
   btn.addEventListener('click', onClick);
   return btn;
@@ -69,6 +177,16 @@ async function postAction(path, body, okMsg) {
 }
 
 async function refreshAll(preserveBanner = false) {
+  if (refreshInFlight) {
+    return;
+  }
+  refreshInFlight = true;
+  if (activeController) {
+    activeController.abort();
+  }
+  activeController = new AbortController();
+  const { signal } = activeController;
+
   refreshBtn.disabled = true;
   refreshBtn.textContent = 'Loading...';
   if (!preserveBanner) {
@@ -76,11 +194,11 @@ async function refreshAll(preserveBanner = false) {
   }
   try {
     const [health, snap, alerts, approvals, audit] = await Promise.all([
-      api('/api/v1/health'),
-      api('/api/v1/snapshot'),
-      api('/api/v1/alerts'),
-      api('/api/v1/approvals'),
-      api('/api/v1/audit?limit=15')
+      api('/api/v1/health', { signal }),
+      api('/api/v1/snapshot', { signal }),
+      api('/api/v1/alerts', { signal }),
+      api('/api/v1/approvals', { signal }),
+      api('/api/v1/audit?limit=15', { signal })
     ]);
 
     isReadOnlyAPI = Boolean(health.api_read_only);
@@ -97,6 +215,9 @@ async function refreshAll(preserveBanner = false) {
       document.getElementById('predEval').textContent = String(pStats.evaluated_count ?? 0);
       document.getElementById('predErrDetail').textContent =
         'Mean abs err: ' + fmtMiB(pStats.mean_abs_error_bytes);
+    } else {
+      document.getElementById('predEval').textContent = '--';
+      document.getElementById('predErrDetail').textContent = 'Mean abs err: --';
     }
 
     if (snap && snap.system && snap.system.memory) {
@@ -108,6 +229,8 @@ async function refreshAll(preserveBanner = false) {
       document.getElementById('swapVal').textContent = fmtMiB(m.swap_used_bytes);
       document.getElementById('cpuVal').textContent = 'CPU: ' + cpu + '%';
       document.getElementById('procCount').textContent = String((snap.processes || []).length);
+    } else {
+      resetSnapshotKPIs();
     }
 
     const alertsBox = document.getElementById('alertsBox');
@@ -126,12 +249,22 @@ async function refreshAll(preserveBanner = false) {
         <pre>${esc((a.recommendation?.supporting_evidence || []).join('\n'))}\nUncertain: ${esc((a.recommendation?.what_is_uncertain || []).join('; '))}</pre>`;
       const actBar = document.createElement('div');
       actBar.className = 'item-actions';
-      actBar.appendChild(createActionButton('Dismiss Alert', 'secondary', () => {
-        const reason = window.prompt('Reason for dismissing alert ' + a.id + ':', 'Reviewed by operator');
-        if (reason && reason.trim()) {
-          postAction('/api/v1/alerts/' + encodeURIComponent(a.id) + '/dismiss', { reason: reason.trim() }, 'Alert dismissed.');
+      actBar.appendChild(createActionButton(
+        'Dismiss Alert',
+        'secondary',
+        'Dismiss alert ' + a.id,
+        async () => {
+          const reason = await openDialog({
+            title: 'Dismiss Alert',
+            message: 'Enter a reason for dismissing alert ' + a.id + ':',
+            inputLabel: 'Dismissal reason',
+            defaultValue: 'Reviewed by operator'
+          });
+          if (reason) {
+            postAction('/api/v1/alerts/' + encodeURIComponent(a.id) + '/dismiss', { reason }, 'Alert dismissed.');
+          }
         }
-      }));
+      ));
       row.appendChild(actBar);
       alertsBox.appendChild(row);
     });
@@ -154,7 +287,7 @@ async function refreshAll(preserveBanner = false) {
         <div class="muted">Impact: ${esc(p.expected_impact)} | Risks: ${esc(p.possible_risks)}</div>`;
       const actBar = document.createElement('div');
       actBar.className = 'item-actions';
-      const approveBtn = createActionButton('Approve', '', () => {
+      const approveBtn = createActionButton('Approve', '', 'Approve proposal ' + p.proposal_id, () => {
         const msg = p.read_only
           ? 'Proposal approved. Click Execute Approved to run read-only action.'
           : 'Proposal approved. Review details and click Execute Approved.';
@@ -163,13 +296,13 @@ async function refreshAll(preserveBanner = false) {
           msg);
       });
       approveBtn.disabled = isReadOnlyAPI || !isPending;
-      const rejectBtn = createActionButton('Reject', 'secondary', () => {
+      const rejectBtn = createActionButton('Reject', 'secondary', 'Reject proposal ' + p.proposal_id, () => {
         postAction('/api/v1/approvals/' + encodeURIComponent(p.proposal_id) + '/decide',
           { status: 'rejected', approved_by: 'dashboard-operator', reason: 'Rejected via UI' },
           'Proposal rejected.');
       });
       rejectBtn.disabled = isReadOnlyAPI || !isPending;
-      const execBtn = createActionButton('Execute Approved', 'secondary', () => {
+      const execBtn = createActionButton('Execute Approved', 'secondary', 'Execute approved proposal ' + p.proposal_id, () => {
         postAction('/api/v1/approvals/' + encodeURIComponent(p.proposal_id) + '/execute', {}, 'Approved action executed.');
       });
       execBtn.disabled = isReadOnlyAPI || !isApproved;
@@ -186,20 +319,29 @@ async function refreshAll(preserveBanner = false) {
       ? '<span class="muted">No audit entries recorded yet.</span>'
       : auditList.map(e => `<div class="item"><code>${esc(e.timestamp)}</code> <strong>${esc(e.type)}</strong> (${esc(e.actor)}): ${esc(e.summary)}</div>`).join('');
   } catch (err) {
-    if (autoTimer && (err.message.startsWith('401') || err.message.startsWith('429'))) {
-      clearInterval(autoTimer);
-      autoTimer = null;
-      autoRefreshEl.checked = false;
+    if (err.name === 'AbortError') {
+      return;
+    }
+    const status = err.status || 0;
+    if (status === 401 || status === 403 || status === 429 || status >= 500 || err instanceof TypeError) {
+      pauseAutoRefresh();
     }
     setBanner('API error: ' + err.message, true);
-    document.getElementById('alertsBox').textContent = '--';
-    document.getElementById('approvalsBox').textContent = '--';
-    document.getElementById('auditBox').textContent = '--';
+    resetAllPanels();
   } finally {
+    refreshInFlight = false;
+    activeController = null;
     refreshBtn.disabled = false;
     refreshBtn.textContent = 'Refresh';
   }
 }
+
+tokEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    refreshAll(false);
+  }
+});
 
 autoRefreshEl.addEventListener('change', () => {
   if (autoTimer) {
@@ -208,13 +350,17 @@ autoRefreshEl.addEventListener('change', () => {
   }
   if (autoRefreshEl.checked) {
     refreshAll(false);
-    autoTimer = setInterval(() => refreshAll(false), 10000);
+    autoTimer = setInterval(() => refreshAll(true), 10000);
   }
 });
 
 refreshBtn.addEventListener('click', () => refreshAll(false));
-deleteHistoryBtn.addEventListener('click', () => {
-  if (window.confirm('Delete all stored metrics, baselines, and incident history? Audit log entries are preserved.')) {
+deleteHistoryBtn.addEventListener('click', async () => {
+  const confirmed = await openDialog({
+    title: 'Delete Stored History',
+    message: 'Delete all stored metrics, baselines, and incident history? Append-only audit log entries are preserved.'
+  });
+  if (confirmed) {
     postAction('/api/v1/history/delete', { confirm: true, actor: 'dashboard-operator' }, 'Stored history deleted.');
   }
 });

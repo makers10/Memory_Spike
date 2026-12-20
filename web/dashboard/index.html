@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <a href="#mainContent" class="skip-link">Skip to main content</a>
   <header>
     <div>
       <h1>Memory_Spike (MemGuard)</h1>
@@ -16,14 +17,15 @@
       <label for="token">Bearer Token</label>
       <input id="token" type="password" placeholder="Enter API bearer token" autocomplete="off">
       <button id="refreshBtn" type="button">Refresh</button>
-      <label><input id="autoRefresh" type="checkbox"> Auto (10s)</label>
+      <label class="toggle-label"><input id="autoRefresh" type="checkbox"> Auto (10s)</label>
       <span id="modeBadge" class="badge" aria-live="polite">mode: --</span>
     </div>
   </header>
 
-  <div id="statusBanner" class="status-banner hidden" role="alert" aria-live="polite"></div>
+  <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite"></div>
 
   <main>
+    <div id="mainContent" tabindex="-1"></div>
     <div class="grid">
       <div class="card"><div class="muted">System RAM Pressure</div><div id="ramPct" class="metric-val">--</div><div id="ramDetail" class="muted">--</div></div>
       <div class="card"><div class="muted">Swap Used</div><div id="swapVal" class="metric-val">--</div><div id="cpuVal" class="muted">CPU: --</div></div>
@@ -32,24 +34,39 @@
       <div class="card"><div class="muted">Evaluated Forecasts</div><div id="predEval" class="metric-val">--</div><div id="predErrDetail" class="muted">Mean abs err: --</div></div>
     </div>
 
-    <section class="card" aria-live="polite">
+    <section class="card" aria-labelledby="alertsHeading">
       <div class="section-header">
-        <h2>Active Alerts &amp; Explainable Recommendations</h2>
+        <h2 id="alertsHeading">Active Alerts &amp; Explainable Recommendations</h2>
         <button id="deleteHistoryBtn" type="button" class="danger" disabled>Delete History</button>
       </div>
       <div id="alertsBox" class="muted">Enter bearer token and click Refresh.</div>
     </section>
 
-    <section class="card" aria-live="polite">
+    <section class="card" aria-labelledby="approvalsHeading">
       <h2 id="approvalsHeading">User Approvals (Pending &amp; Approved)</h2>
       <div id="approvalsBox" class="muted">--</div>
     </section>
 
-    <section class="card" aria-live="polite">
-      <h2>Recent Audit Log</h2>
+    <section class="card" aria-labelledby="auditHeading">
+      <h2 id="auditHeading">Recent Audit Log</h2>
       <div id="auditBox" class="muted">--</div>
     </section>
   </main>
+
+  <dialog id="actionDialog" aria-labelledby="dialogTitle">
+    <form id="dialogForm" method="dialog">
+      <h3 id="dialogTitle">Confirm Action</h3>
+      <p id="dialogMessage" class="muted"></p>
+      <div id="dialogInputWrap" class="hidden">
+        <label for="dialogInput" id="dialogInputLabel">Reason</label>
+        <input id="dialogInput" type="text" autocomplete="off">
+      </div>
+      <div class="dialog-actions">
+        <button id="dialogCancelBtn" type="button" class="secondary">Cancel</button>
+        <button id="dialogConfirmBtn" type="submit">Confirm</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>
