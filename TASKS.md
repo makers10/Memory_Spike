@@ -21,3 +21,20 @@
 - [x] Phase 10: Historical trend-based prediction (`prediction.TrendPredictor` with confidence bounds, pressure risk, and error tracking), privacy hardening (`privacy.Policy`, `StrictRedactor`, `GuardedAIClient`), and cross-platform verification scripts (`scripts/verify.ps1`, `scripts/verify.sh`)
 
 ## All 10 Planned Roadmap Phases Complete
+
+## Post-Audit Enterprise Hardening (2026-12-19 to 2026-12-20)
+- [x] Approval gateway concurrency race, TOCTOU PID verification, fail-closed audit, TTL recheck, eviction protection (`de0949b`, `342ff8a`, `c5c5490`)
+- [x] Audit log query ordering, caller hash stripping, archive TS seeding, symlink/size/truncate safety (`990a241`)
+- [x] Dashboard active approved proposals, accessible `<dialog>` modal, abort guard, KPI reset, WCAG contrast (`8648826`, `b508249`)
+- [x] SQLite `secure_delete`, newest history ordering, safe compaction, batch drop tracking & reset guards (`87a91e9`, `1c58c2f`)
+- [x] Config validation bounds, loopback-only API, file-size/trailing-JSON limits (`7523fce`)
+- [x] Privacy redaction expansion, fuzz test, fail-closed AI client, SSRF-pinned dialer, env allowlist, BiDi/C1 sanitization (`f38ebf5`, `9f9afc7`)
+- [x] App runner lifecycle hardening, logger redaction, atomic token file, `aiDispatcher` race fix (`afc3701`, `026fe6e`)
+- [x] Collector/sysprobe degradation, cached self-probe, scheduler `done` channel reuse (`3c4d52c`)
+- [x] Metrics, detection, guard, baseline, alerting, analyzer, investigator, predictor, recommendation fixes (`e5e98ce`, `deccc3d`, `a9a437f`, `ddcb134`)
+- [x] API headers, strict JSON, rate-limit normalization, audit verify endpoint (`215b004`)
+- [x] CI least-privilege permissions, concurrency, module verify, script parity, `.gitattributes` (`9cbe5e8`)
+- [x] Verified `gofmt -l .`, `go vet -p 1 ./...`, `go test -p 1 -count=1 ./...`, and GitHub Actions Linux `-race` + Windows CI green on `026fe6e`
+- [ ] Deferred: Windows NTFS owner-only DACL helper beyond `0600`
+- [ ] Deferred: Optional TLS listener if non-loopback API binding is ever needed
+- [ ] Deferred: Pin GitHub Actions (`checkout`, `setup-go`) to exact commit SHAs

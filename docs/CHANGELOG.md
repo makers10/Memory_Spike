@@ -1,5 +1,39 @@
 # Changelog — Memory_Spike (MemGuard)
 
+## [1.0.9] - 2026-12-20
+### Fixed
+- **Approval & Audit Safety (`internal/approval`, `internal/audit`, `internal/api`, `web/dashboard`):**
+  - Prevented concurrent `ExecuteApproved` replay race via `executing` guard (`de0949b`).
+  - Re-verified `PID + Name + StartTime` inside the inspect executor and tracked `identityVerified` accurately (`342ff8a`).
+  - Fixed `FileLogger.Query` to return the most recent entries chronologically, stripped caller-supplied `hash`, enforced 20-digit archive timestamps with startup seeding, rejected symlinks, capped record size at 256 KiB, and truncated short/failed writes (`990a241`).
+  - Kept approved non-expired proposals visible via `ListActive` so the dashboard completes `Approve -> Execute` (`8648826`).
+  - Enforced fail-closed audit writes (using `context.WithoutCancel` + 5s timeout post-execution), policy-denial finalization/auditing, post-identity-check TTL revalidation, and eviction protection for `StatusApproved` proposals (`c5c5490`).
+  - Hardened local HTTP API with `CORP`/`COOP`, stricter CSP (`frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'`), `MaxHeaderBytes`, `Start` re-entrancy guard, IPv4-mapped IPv6 rate-limit normalization, oldest-entry eviction after expiry pruning, strict JSON trailing-token & `null` checks, `Content-Type` enforcement when present, buffered `writeJSON`, sanitized sentinel error mapping, non-nil empty arrays, and `GET /api/v1/audit/verify` (`215b004`).
+- **Storage & Config Hardening (`internal/storage`, `migrations`, `internal/config`):**
+  - Added forward migration `migrations/0002_recommendations_index.sql`, enabled `PRAGMA secure_delete = ON`, applied `0600` perms to DB/WAL/SHM files, clamped `uint64` to `int64`, sanitized `NaN`/`Inf` floats, preserved zero `StartTime`, returned newest `limit` rows ascending, prevented orphan recommendations in `EnforceMaxSize`/`PruneOlderThan`, compacted once using live page counts, and included `-wal` in `DatabaseSizeBytes` (`87a91e9`).
+  - Counted and zeroed dropped `BatchWriter` tails, added `OnDrop`/`DroppedCount`, and guarded `Flush`/`Close`/`Reset` with `flushMu` and `resetGen` (`1c58c2f`).
+  - Tightened `Config.Validate()` and `LoadFromFile()` with 1 MiB cap, trailing-JSON rejection, finite float guards, upper bounds, SQLite `file:` URI rejection, DB/audit path separation, non-loopback HTTP API rejection while TLS is absent, port/token/logging/baseline checks, and case-insensitive loopback matching (`7523fce`).
+- **Privacy & Cloud AI Security (`internal/privacy`, `internal/alerting`):**
+  - Expanded `StrictRedactor` (JSON-quoted/escaped/URL-encoded paths, all URI-scheme credentials, `Basic` auth, raw JWT/AWS/GitHub/OpenAI keys, PEM keys, CLI flags), redacted `ProcessInvolved`/IDs, forced username redaction on outbound AI, failed closed on nil redactor, added `FuzzStrictRedactor`, and redacted `LogNotifier` output (`f38ebf5`).
+  - Hardened `HTTPExplanationClient` against SSRF (pinned safe IP dialer blocking link-local/metadata/private/unspecified/multicast IPs), rejected URL userinfo/query/fragment, allowlisted `APIKeyEnv`, capped outbound payload (`64 KiB`) and timeout (`<= 60s`), stripped C1/BiDi/zero-width chars, redacted API errors, and wrapped prompt telemetry in `<untrusted_redacted_telemetry>` tags (`9f9afc7`).
+- **App Lifecycle, CI Race Fix & Platform Probes (`internal/app`, `internal/logging`, `cmd`, `internal/collector`, `platform/internal/sysprobe`, `internal/scheduler`):**
+  - Added `logging.NewLoggerWithRedactor` and `run_id`, atomic symlink-safe `api.token` write/cleanup, `resetGen` in-flight wipe guard, race-safe `aiAdvisoryDispatcher`, split shutdown budgets, `advisory_only`/`untrusted_ai_output` log fields, and clean `flag.ErrHelp` exit `0` (`afc3701`).
+  - Fixed the Linux `-race` CI failure introduced in `afc3701` by initializing `aiDispatcher` **before** `sched.Start(ctx)` (`026fe6e`). Verified green on GitHub Actions run `50655600025` (both Linux `-race` and Windows jobs passed).
+  - Marked collector health degraded on process-collection failures, surfaced self-probe errors, cached `SelfProcessProbe` handle for real CPU% delta, guarded swap overflow & percentage bounds, moved `seen` after successful `readProcess`, avoided unbounded `cpuHistory` growth on `CollectProcessByPID`, reused a single scheduler `done` channel, and checked `ctx.Err()` in scheduler loops (`3c4d52c`).
+- **Analytics & Core Accuracy (`internal/metrics`, `internal/detection`, `internal/baseline`, `internal/alerting`, `internal/analyzer`, `internal/investigation`, `internal/prediction`, `internal/recommendation`):**
+  - Fixed `ProcessIdentity.Matches` duration overflow and invalid PID/Name matching (`e5e98ce`).
+  - Tightened `gradualGrowthTrigger`, leak `elevatedDur` span, recovery `refStdDev`, sorted `growthMetrics`, 3-tick guard grace, identity check, and sawtooth trough checks (`deccc3d`).
+  - Added `Flush` reset/version guards, persisted baseline blending, NTP backward-jump clamp, div-by-zero guard, 1s `StartTime` alert deduplication tolerance, max severity preservation during cooldown, and `Dismiss` rollback on hook error (`a9a437f`).
+  - Added safe deltas, metric-kind checks, recent-reclaim downgrade, timestamp dedupe, dynamic `SupportingIDs`, `HistoryLookup` error surfacing, `n/a` missing OS metrics, bounded predictor series/3-tick eviction, `InsufficientHistory` rejection, and unique incident/recommendation/action IDs (`ddcb134`).
+- **Dashboard UX/WCAG & CI Hygiene (`web/dashboard`, `.github/workflows/ci.yml`, `scripts`, `.gitattributes`):**
+  - Replaced `window.prompt`/`window.confirm` with accessible `<dialog>`, added skip link, `aria-labelledby`, per-button `aria-label`s, `Enter` submit, JSON error parsing, `AbortController`/in-flight guard, KPI reset on errors/empty snapshot, auto-refresh pause on `401`/`403`/`429`/`5xx`/network error, raised border contrast (`#64748b`), and styled placeholders (`b508249`).
+  - Added `permissions: contents: read`, `concurrency`, `timeout-minutes`, `go-version-file: go.mod`, `go mod verify`, Linux `verify.sh` parity, PowerShell `try/finally` env restoration, and `.gitattributes` LF rules for `*.json`/`*.js`/`*.css`/`*.html` (`9cbe5e8`).
+
+### Known Deferred Items
+- Windows NTFS owner-only DACL enforcement beyond POSIX `0600` (Go's `os.Chmod` does not tighten NTFS DACLs).
+- Built-in TLS listener for non-loopback API binding (config rejects non-loopback `api.listen_address` while HTTP-only).
+- Pinning GitHub Actions (`actions/checkout`, `actions/setup-go`) to exact commit SHAs.
+
 ## [1.0.8] - 2026-12-18
 ### Fixed
 - **LOW-004 (`internal/audit/file_logger.go`):** Added size-based JSONL log rotation (`NewFileLoggerWithOptions`, default `50 MiB`) preserving continuous SHA-256 hash chaining and verification across rotated archive segments.
