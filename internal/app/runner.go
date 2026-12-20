@@ -27,6 +27,7 @@ import (
 	"github.com/memory-spike/memguard/internal/collector"
 	"github.com/memory-spike/memguard/internal/config"
 	"github.com/memory-spike/memguard/internal/detection"
+	"github.com/memory-spike/memguard/internal/fssec"
 	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/logging"
 	"github.com/memory-spike/memguard/internal/metrics"
@@ -767,7 +768,7 @@ func writeTokenFileAtomically(tokenPath, token string) error {
 		return err
 	}
 	cleanup = false
-	_ = os.Chmod(tokenPath, 0o600)
+	_ = fssec.RestrictOwnerOnly(tokenPath)
 	return nil
 }
 

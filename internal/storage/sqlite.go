@@ -18,6 +18,7 @@ import (
 
 	"github.com/memory-spike/memguard/internal/baseline"
 	"github.com/memory-spike/memguard/internal/config"
+	"github.com/memory-spike/memguard/internal/fssec"
 	"github.com/memory-spike/memguard/internal/investigation"
 	"github.com/memory-spike/memguard/internal/metrics"
 	"github.com/memory-spike/memguard/internal/recommendation"
@@ -765,7 +766,7 @@ func (s *SQLiteStore) isMemory() bool {
 
 func chmodSQLiteFiles(dbPath string) {
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		_ = os.Chmod(p, 0o600)
+		_ = fssec.RestrictOwnerOnly(p)
 	}
 }
 

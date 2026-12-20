@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/memory-spike/memguard/internal/fssec"
 )
 
 const (
@@ -72,7 +74,7 @@ func NewFileLoggerWithOptions(path string, maxFileBytes int64) (*FileLogger, err
 	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("close audit log %q: %w", path, err)
 	}
-	_ = os.Chmod(path, 0o600)
+	_ = fssec.RestrictOwnerOnly(path)
 	return fl, nil
 }
 
@@ -377,13 +379,13 @@ func (l *FileLogger) rotateIfNeededLocked() error {
 	if err := os.Rename(l.path, archivePath); err != nil {
 		return fmt.Errorf("rotate audit log: %w", err)
 	}
-	_ = os.Chmod(archivePath, 0o600)
+	_ = fssec.RestrictOwnerOnly(archivePath)
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("reopen active audit log: %w", err)
 	}
 	_ = f.Close()
-	_ = os.Chmod(l.path, 0o600)
+	_ = fssec.RestrictOwnerOnly(l.path)
 	return nil
 }
 
