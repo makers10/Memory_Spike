@@ -3,22 +3,44 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MemGuard — Local System Monitor</title>
+  <title>MemGuard — Memory Spike &amp; Leak Monitor</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
-  <header>
-    <div>
-      <h1>Memory_Spike (MemGuard)</h1>
-      <div class="muted">MONITOR &rarr; INVESTIGATE &rarr; EXPLAIN &rarr; RECOMMEND &rarr; USER APPROVAL</div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-row">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1>Memory_Spike <span class="brand-sub">MemGuard</span></h1>
+      </div>
+      <div class="pipeline" aria-label="Incident lifecycle pipeline">
+        <span>MONITOR</span>
+        <span class="sep" aria-hidden="true">&rarr;</span>
+        <span>INVESTIGATE</span>
+        <span class="sep" aria-hidden="true">&rarr;</span>
+        <span>EXPLAIN</span>
+        <span class="sep" aria-hidden="true">&rarr;</span>
+        <span>RECOMMEND</span>
+        <span class="sep" aria-hidden="true">&rarr;</span>
+        <span class="pipe-final">USER APPROVAL</span>
+      </div>
     </div>
+
     <div class="controls">
-      <label for="token">Bearer Token</label>
-      <input id="token" type="password" placeholder="Enter API bearer token" autocomplete="off">
-      <button id="refreshBtn" type="button">Refresh</button>
+      <div class="token-group">
+        <label for="token">Bearer Token</label>
+        <div class="token-input-wrap">
+          <input id="token" type="password" placeholder="Paste token from data/api.token" autocomplete="off">
+          <button id="toggleTokenBtn" type="button" class="secondary icon-btn" aria-label="Show bearer token">Show</button>
+        </div>
+      </div>
+      <button id="refreshBtn" type="button">Connect &amp; Refresh</button>
       <label class="toggle-label"><input id="autoRefresh" type="checkbox"> Auto (10s)</label>
+      <span id="connBadge" class="badge badge-warn">Not connected</span>
       <span id="modeBadge" class="badge" aria-live="polite">mode: --</span>
+      <span id="lastUpdated" class="muted">Updated: --</span>
     </div>
   </header>
 
@@ -26,30 +48,75 @@
 
   <main>
     <div id="mainContent" tabindex="-1"></div>
-    <div class="grid">
-      <div class="card"><div class="muted">System RAM Pressure</div><div id="ramPct" class="metric-val">--</div><div id="ramDetail" class="muted">--</div></div>
-      <div class="card"><div class="muted">Swap Used</div><div id="swapVal" class="metric-val">--</div><div id="cpuVal" class="muted">CPU: --</div></div>
-      <div class="card"><div class="muted">MemGuard Overhead</div><div id="selfMem" class="metric-val">--</div><div id="selfHealth" class="muted">Health: --</div></div>
-      <div class="card"><div class="muted">Tracked Processes</div><div id="procCount" class="metric-val">--</div><div id="alertCount" class="muted">Active Alerts: --</div></div>
-      <div class="card"><div class="muted">Evaluated Forecasts</div><div id="predEval" class="metric-val">--</div><div id="predErrDetail" class="muted">Mean abs err: --</div></div>
+
+    <section class="grid" aria-label="System telemetry overview">
+      <article class="card kpi-card">
+        <div class="kpi-label">System RAM Pressure</div>
+        <div id="ramPct" class="metric-val">--</div>
+        <div class="meter" aria-hidden="true"><div id="ramBar" class="meter-fill"></div></div>
+        <div id="ramDetail" class="muted">--</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Swap &amp; Host CPU</div>
+        <div id="swapVal" class="metric-val">--</div>
+        <div class="meter" aria-hidden="true"><div id="cpuBar" class="meter-fill meter-cpu"></div></div>
+        <div id="cpuVal" class="muted">CPU: --</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">MemGuard Overhead</div>
+        <div id="selfMem" class="metric-val">--</div>
+        <div id="selfHealth" class="muted">Collector: --</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Tracked Processes</div>
+        <div id="procCount" class="metric-val">--</div>
+        <div id="alertCount" class="muted">Active Alerts: --</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Evaluated Forecasts</div>
+        <div id="predEval" class="metric-val">--</div>
+        <div id="predErrDetail" class="muted">Mean abs err: --</div>
+      </article>
+    </section>
+
+    <section class="card" aria-labelledby="processesHeading">
+      <div class="section-header">
+        <div>
+          <h2 id="processesHeading">Top Tracked Processes</h2>
+          <p class="muted section-sub">Ordered by primary OS memory metric (RSS / Working Set / Private Bytes kept distinct)</p>
+        </div>
+        <span id="procTableCount" class="badge">0 shown</span>
+      </div>
+      <div id="processesBox" class="table-wrap muted">Paste your bearer token from <code>data/api.token</code> and click Connect &amp; Refresh.</div>
+    </section>
+
+    <div class="two-col">
+      <section class="card" aria-labelledby="alertsHeading">
+        <div class="section-header">
+          <h2 id="alertsHeading">Active Alerts &amp; Recommendations</h2>
+          <button id="deleteHistoryBtn" type="button" class="danger" disabled>Delete History</button>
+        </div>
+        <div id="alertsBox" class="muted">Waiting for connection.</div>
+      </section>
+
+      <section class="card" aria-labelledby="approvalsHeading">
+        <div class="section-header">
+          <h2 id="approvalsHeading">User Approvals (Pending &amp; Approved)</h2>
+        </div>
+        <div id="approvalsBox" class="muted">Waiting for connection.</div>
+      </section>
     </div>
 
-    <section class="card" aria-labelledby="alertsHeading">
-      <div class="section-header">
-        <h2 id="alertsHeading">Active Alerts &amp; Explainable Recommendations</h2>
-        <button id="deleteHistoryBtn" type="button" class="danger" disabled>Delete History</button>
-      </div>
-      <div id="alertsBox" class="muted">Enter bearer token and click Refresh.</div>
-    </section>
-
-    <section class="card" aria-labelledby="approvalsHeading">
-      <h2 id="approvalsHeading">User Approvals (Pending &amp; Approved)</h2>
-      <div id="approvalsBox" class="muted">--</div>
-    </section>
-
     <section class="card" aria-labelledby="auditHeading">
-      <h2 id="auditHeading">Recent Audit Log</h2>
-      <div id="auditBox" class="muted">--</div>
+      <div class="section-header">
+        <h2 id="auditHeading">Recent Audit Log</h2>
+        <button id="verifyAuditBtn" type="button" class="secondary" disabled>Verify Chain Integrity</button>
+      </div>
+      <div id="auditBox" class="muted">Waiting for connection.</div>
     </section>
   </main>
 

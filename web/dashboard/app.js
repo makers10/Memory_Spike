@@ -1,8 +1,12 @@
 const tokEl = document.getElementById('token');
+const toggleTokenBtn = document.getElementById('toggleTokenBtn');
 const refreshBtn = document.getElementById('refreshBtn');
 const autoRefreshEl = document.getElementById('autoRefresh');
 const deleteHistoryBtn = document.getElementById('deleteHistoryBtn');
+const verifyAuditBtn = document.getElementById('verifyAuditBtn');
 const statusBanner = document.getElementById('statusBanner');
+const connBadge = document.getElementById('connBadge');
+const lastUpdatedEl = document.getElementById('lastUpdated');
 
 const actionDialog = document.getElementById('actionDialog');
 const dialogForm = document.getElementById('dialogForm');
@@ -39,6 +43,7 @@ async function api(path, opts = {}) {
     }
     const err = new Error(res.status + ' ' + detail);
     err.status = res.status;
+    err.detail = detail;
     throw err;
   }
   return res.json();
@@ -73,27 +78,101 @@ function setBanner(msg, isError = false) {
   statusBanner.className = isError ? 'status-banner error' : 'status-banner';
 }
 
+function setConnState(label, tone) {
+  connBadge.textContent = label;
+  connBadge.className = 'badge badge-' + tone;
+}
+
+function updateMeter(el, pct) {
+  const clamped = typeof pct === 'number' && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+  el.style.width = clamped.toFixed(1) + '%';
+  el.classList.remove('warn', 'danger');
+  if (clamped >= 85) {
+    el.classList.add('danger');
+  } else if (clamped >= 70) {
+    el.classList.add('warn');
+  }
+}
+
+function primaryMemoryBytes(proc) {
+  const m = proc?.memory || {};
+  switch (m.primary_kind) {
+    case 'private_bytes': return m.private_bytes ?? 0;
+    case 'working_set': return m.working_set_bytes ?? 0;
+    case 'rss': return m.rss_bytes ?? 0;
+    case 'vms': return m.vms_bytes ?? 0;
+    default:
+      return m.private_bytes ?? m.working_set_bytes ?? m.rss_bytes ?? m.vms_bytes ?? 0;
+  }
+}
+
+function renderProcessesTable(procs) {
+  const box = document.getElementById('processesBox');
+  const countBadge = document.getElementById('procTableCount');
+  const list = (procs || []).slice().sort((a, b) => primaryMemoryBytes(b) - primaryMemoryBytes(a)).slice(0, 15);
+  countBadge.textContent = list.length + ' shown';
+  if (list.length === 0) {
+    box.innerHTML = '<span class="muted">No process telemetry in latest snapshot.</span>';
+    return;
+  }
+  const rows = list.map(p => {
+    const id = p.identity || {};
+    const m = p.memory || {};
+    const prim = primaryMemoryBytes(p);
+    const cpu = typeof p.cpu_percent === 'number' && Number.isFinite(p.cpu_percent) ? p.cpu_percent.toFixed(1) + '%' : '--';
+    return `<tr>
+      <td class="num">${esc(id.pid)}</td>
+      <td><strong>${esc(id.app_key || id.name)}</strong> <span class="muted">(${esc(id.name)})</span></td>
+      <td><code>${esc(m.primary_kind || '--')}</code></td>
+      <td class="num"><strong>${esc(fmtMiB(prim))}</strong></td>
+      <td class="num">${m.working_set_bytes != null ? esc(fmtMiB(m.working_set_bytes)) : '--'}</td>
+      <td class="num">${m.rss_bytes != null ? esc(fmtMiB(m.rss_bytes)) : '--'}</td>
+      <td class="num">${esc(cpu)}</td>
+    </tr>`;
+  }).join('');
+
+  box.innerHTML = `<table>
+    <thead>
+      <tr>
+        <th class="num">PID</th>
+        <th>Process</th>
+        <th>Primary Metric</th>
+        <th class="num">Primary</th>
+        <th class="num">Working Set</th>
+        <th class="num">RSS</th>
+        <th class="num">CPU</th>
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
 function resetSnapshotKPIs() {
   document.getElementById('ramPct').textContent = '--';
   document.getElementById('ramDetail').textContent = '--';
   document.getElementById('swapVal').textContent = '--';
   document.getElementById('cpuVal').textContent = 'CPU: --';
   document.getElementById('procCount').textContent = '--';
+  document.getElementById('procTableCount').textContent = '0 shown';
+  updateMeter(document.getElementById('ramBar'), 0);
+  updateMeter(document.getElementById('cpuBar'), 0);
 }
 
-function resetAllPanels() {
+function resetAllPanels(placeholderMsg = '--') {
   isReadOnlyAPI = true;
   deleteHistoryBtn.disabled = true;
+  verifyAuditBtn.disabled = true;
   document.getElementById('modeBadge').textContent = 'mode: --';
   document.getElementById('selfMem').textContent = '--';
-  document.getElementById('selfHealth').textContent = 'Health: --';
+  document.getElementById('selfHealth').textContent = 'Collector: --';
   document.getElementById('alertCount').textContent = 'Active Alerts: --';
   document.getElementById('predEval').textContent = '--';
   document.getElementById('predErrDetail').textContent = 'Mean abs err: --';
   resetSnapshotKPIs();
-  document.getElementById('alertsBox').textContent = '--';
-  document.getElementById('approvalsBox').textContent = '--';
-  document.getElementById('auditBox').textContent = '--';
+  document.getElementById('processesBox').textContent = placeholderMsg;
+  document.getElementById('alertsBox').textContent = placeholderMsg;
+  document.getElementById('approvalsBox').textContent = placeholderMsg;
+  document.getElementById('auditBox').textContent = placeholderMsg;
 }
 
 function pauseAutoRefresh() {
@@ -172,8 +251,25 @@ async function postAction(path, body, okMsg) {
     setBanner(okMsg, false);
     await refreshAll(true);
   } catch (err) {
-    setBanner('Action failed: ' + err.message, true);
+    setBanner('Action failed: ' + (err.detail || err.message), true);
   }
+}
+
+function friendlyErrorMessage(err) {
+  const status = err.status || 0;
+  if (status === 401) {
+    return 'Authentication required: paste the bearer token from data/api.token and click Connect & Refresh.';
+  }
+  if (status === 429) {
+    return 'Rate limit active: too many failed token attempts. Wait 60 seconds, then paste the valid token from data/api.token.';
+  }
+  if (status === 403) {
+    return 'Forbidden: ' + (err.detail || 'API is in read-only mode.');
+  }
+  if (err instanceof TypeError) {
+    return 'Cannot reach MemGuard API at ' + window.location.origin + '. Verify the daemon is running.';
+  }
+  return 'API error: ' + err.message;
 }
 
 async function refreshAll(preserveBanner = false) {
@@ -188,13 +284,14 @@ async function refreshAll(preserveBanner = false) {
   const { signal } = activeController;
 
   refreshBtn.disabled = true;
-  refreshBtn.textContent = 'Loading...';
+  refreshBtn.textContent = 'Connecting...';
   if (!preserveBanner) {
     setBanner('');
   }
   try {
-    const [health, snap, alerts, approvals, audit] = await Promise.all([
-      api('/api/v1/health', { signal }),
+    // Authenticate / probe health first (1 request) so missing/wrong tokens never burn 5x rate-limit quota.
+    const health = await api('/api/v1/health', { signal });
+    const [snap, alerts, approvals, audit] = await Promise.all([
       api('/api/v1/snapshot', { signal }),
       api('/api/v1/alerts', { signal }),
       api('/api/v1/approvals', { signal }),
@@ -203,9 +300,13 @@ async function refreshAll(preserveBanner = false) {
 
     isReadOnlyAPI = Boolean(health.api_read_only);
     deleteHistoryBtn.disabled = isReadOnlyAPI;
+    verifyAuditBtn.disabled = false;
+
+    setConnState(isReadOnlyAPI ? 'Connected (Read-Only)' : 'Connected (Assisted)', 'ok');
+    lastUpdatedEl.textContent = 'Updated: ' + new Date().toLocaleTimeString();
 
     document.getElementById('modeBadge').textContent =
-      'mode: ' + health.approval_mode + ' | api_ro: ' + health.api_read_only + ' | local_only: ' + health.local_only;
+      'mode: ' + health.approval_mode + ' | local_only: ' + health.local_only;
     document.getElementById('selfMem').textContent = fmtMiB(health.self_metrics?.memory_bytes);
     document.getElementById('selfHealth').textContent =
       'Collector healthy: ' + Boolean(health.collector_health?.healthy) + ' | Goroutines: ' + (health.self_metrics?.goroutines ?? 0);
@@ -222,28 +323,36 @@ async function refreshAll(preserveBanner = false) {
 
     if (snap && snap.system && snap.system.memory) {
       const m = snap.system.memory;
-      const pct = typeof m.memory_pressure_percent === 'number' ? m.memory_pressure_percent.toFixed(1) : '--';
-      const cpu = typeof snap.system.cpu_usage_percent === 'number' ? snap.system.cpu_usage_percent.toFixed(1) : '--';
-      document.getElementById('ramPct').textContent = pct + '%';
+      const pctNum = typeof m.memory_pressure_percent === 'number' ? m.memory_pressure_percent : 0;
+      const cpuNum = typeof snap.system.cpu_usage_percent === 'number' ? snap.system.cpu_usage_percent : 0;
+      document.getElementById('ramPct').textContent = pctNum.toFixed(1) + '%';
       document.getElementById('ramDetail').textContent = fmtMiB(m.used_ram_bytes) + ' / ' + fmtMiB(m.total_ram_bytes);
       document.getElementById('swapVal').textContent = fmtMiB(m.swap_used_bytes);
-      document.getElementById('cpuVal').textContent = 'CPU: ' + cpu + '%';
+      document.getElementById('cpuVal').textContent = 'CPU: ' + cpuNum.toFixed(1) + '%';
       document.getElementById('procCount').textContent = String((snap.processes || []).length);
+      updateMeter(document.getElementById('ramBar'), pctNum);
+      updateMeter(document.getElementById('cpuBar'), cpuNum);
+      renderProcessesTable(snap.processes || []);
     } else {
       resetSnapshotKPIs();
+      document.getElementById('processesBox').textContent = 'Waiting for first snapshot...';
     }
 
     const alertsBox = document.getElementById('alertsBox');
     const alertList = alerts.items || [];
     document.getElementById('alertCount').textContent = 'Active Alerts: ' + alertList.length;
     alertsBox.innerHTML = alertList.length === 0
-      ? '<span class="muted">No active memory anomalies.</span>'
+      ? '<span class="muted">No active memory anomalies detected.</span>'
       : '';
     alertList.forEach(a => {
       const row = document.createElement('div');
       row.className = 'item';
+      const verdict = a.recommendation?.leak_verdict || 'unknown';
       row.innerHTML = `
-        <strong>${esc(a.recommendation?.what_happened)}</strong>
+        <div class="item-head">
+          <span class="badge badge-warn">${esc(verdict)}</span>
+          <strong>${esc(a.recommendation?.what_happened)}</strong>
+        </div>
         <div class="muted">Memory: ${esc(a.recommendation?.memory_consumed)} | Baseline: ${esc(a.recommendation?.baseline_comparison)}</div>
         <div class="muted">Why unusual: ${esc(a.recommendation?.why_considered_unusual)}</div>
         <pre>${esc((a.recommendation?.supporting_evidence || []).join('\n'))}\nUncertain: ${esc((a.recommendation?.what_is_uncertain || []).join('; '))}</pre>`;
@@ -282,8 +391,11 @@ async function refreshAll(preserveBanner = false) {
       const row = document.createElement('div');
       row.className = 'item';
       row.innerHTML = `
-        <strong>${esc(p.summary)}</strong> (PID ${esc(p.target_process?.pid)} - ${esc(p.target_process?.name)})
-        <div class="muted">Status: ${esc(status)} | Action: ${esc(p.action_kind)} (${esc(modeLabel)}) | Expires: ${esc(p.expires_at)}</div>
+        <div class="item-head">
+          <span class="badge ${isApproved ? 'badge-ok' : 'badge-warn'}">${esc(status)}</span>
+          <strong>${esc(p.summary)}</strong> (PID ${esc(p.target_process?.pid)} &ndash; ${esc(p.target_process?.name)})
+        </div>
+        <div class="muted">Action: ${esc(p.action_kind)} (${esc(modeLabel)}) | Expires: ${esc(p.expires_at)}</div>
         <div class="muted">Impact: ${esc(p.expected_impact)} | Risks: ${esc(p.possible_risks)}</div>`;
       const actBar = document.createElement('div');
       actBar.className = 'item-actions';
@@ -317,7 +429,7 @@ async function refreshAll(preserveBanner = false) {
     const auditList = audit.items || [];
     auditBox.innerHTML = auditList.length === 0
       ? '<span class="muted">No audit entries recorded yet.</span>'
-      : auditList.map(e => `<div class="item"><code>${esc(e.timestamp)}</code> <strong>${esc(e.type)}</strong> (${esc(e.actor)}): ${esc(e.summary)}</div>`).join('');
+      : auditList.map(e => `<div class="item"><code>${esc(e.timestamp)}</code> <span class="badge">${esc(e.type)}</span> <strong>${esc(e.actor)}</strong>: ${esc(e.summary)}</div>`).join('');
   } catch (err) {
     if (err.name === 'AbortError') {
       return;
@@ -326,15 +438,29 @@ async function refreshAll(preserveBanner = false) {
     if (status === 401 || status === 403 || status === 429 || status >= 500 || err instanceof TypeError) {
       pauseAutoRefresh();
     }
-    setBanner('API error: ' + err.message, true);
-    resetAllPanels();
+    if (status === 429) {
+      setConnState('Rate Limited', 'danger');
+    } else if (status === 401) {
+      setConnState('Token Required', 'warn');
+    } else {
+      setConnState('Disconnected', 'danger');
+    }
+    setBanner(friendlyErrorMessage(err), true);
+    resetAllPanels('Waiting for valid connection.');
   } finally {
     refreshInFlight = false;
     activeController = null;
     refreshBtn.disabled = false;
-    refreshBtn.textContent = 'Refresh';
+    refreshBtn.textContent = 'Connect & Refresh';
   }
 }
+
+toggleTokenBtn.addEventListener('click', () => {
+  const hidden = tokEl.type === 'password';
+  tokEl.type = hidden ? 'text' : 'password';
+  toggleTokenBtn.textContent = hidden ? 'Hide' : 'Show';
+  toggleTokenBtn.setAttribute('aria-label', hidden ? 'Hide bearer token' : 'Show bearer token');
+});
 
 tokEl.addEventListener('keydown', e => {
   if (e.key === 'Enter') {
@@ -355,6 +481,21 @@ autoRefreshEl.addEventListener('change', () => {
 });
 
 refreshBtn.addEventListener('click', () => refreshAll(false));
+
+verifyAuditBtn.addEventListener('click', async () => {
+  try {
+    setBanner('Verifying audit hash chain...', false);
+    const res = await api('/api/v1/audit/verify');
+    if (res.valid) {
+      setBanner('Audit log SHA-256 hash chain verified intact.', false);
+    } else {
+      setBanner('Audit integrity check failed.', true);
+    }
+  } catch (err) {
+    setBanner(friendlyErrorMessage(err), true);
+  }
+});
+
 deleteHistoryBtn.addEventListener('click', async () => {
   const confirmed = await openDialog({
     title: 'Delete Stored History',
