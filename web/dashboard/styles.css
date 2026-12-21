@@ -239,11 +239,14 @@ button.icon-btn {
   gap: 8px;
 }
 .inspect-panel {
-  margin-top: 14px;
+  margin-bottom: 14px;
   padding: 14px;
   border-radius: 10px;
   border: 1px solid var(--accent);
   background: var(--card-alt);
+}
+tr.selected-row td {
+  background: rgba(56, 189, 248, 0.12);
 }
 .inspect-head {
   display: flex;

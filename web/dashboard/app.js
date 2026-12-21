@@ -114,7 +114,7 @@ function primaryMemoryBytes(proc) {
   }
 }
 
-function inspectProcess(proc) {
+function inspectProcess(proc, scroll = false) {
   if (!proc) {
     selectedInspectPID = null;
     processInspectBox.classList.add('hidden');
@@ -165,7 +165,13 @@ function inspectProcess(proc) {
   `;
   const closeBtn = document.getElementById('closeInspectBtn');
   if (closeBtn) {
-    closeBtn.addEventListener('click', () => inspectProcess(null));
+    closeBtn.addEventListener('click', () => {
+      inspectProcess(null);
+      document.querySelectorAll('tr.selected-row').forEach(r => r.classList.remove('selected-row'));
+    });
+  }
+  if (scroll) {
+    processInspectBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 }
 
@@ -183,7 +189,8 @@ function renderProcessesTable(procs) {
     const m = p.memory || {};
     const prim = primaryMemoryBytes(p);
     const cpu = typeof p.cpu_percent === 'number' && Number.isFinite(p.cpu_percent) ? p.cpu_percent.toFixed(1) + '%' : '--';
-    return `<tr>
+    const selectedClass = selectedInspectPID === id.pid ? ' class="selected-row"' : '';
+    return `<tr${selectedClass}>
       <td class="num">${esc(id.pid)}</td>
       <td><strong>${esc(id.app_key || id.name)}</strong> <span class="muted">(${esc(id.name)})</span></td>
       <td><code>${esc(m.primary_kind || '--')}</code></td>
@@ -214,7 +221,12 @@ function renderProcessesTable(procs) {
   box.querySelectorAll('.inspect-proc-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.getAttribute('data-idx'));
-      inspectProcess(list[idx]);
+      box.querySelectorAll('tr.selected-row').forEach(r => r.classList.remove('selected-row'));
+      const row = btn.closest('tr');
+      if (row) {
+        row.classList.add('selected-row');
+      }
+      inspectProcess(list[idx], true);
     });
   });
   if (selectedInspectPID != null) {
