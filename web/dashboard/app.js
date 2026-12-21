@@ -6,6 +6,9 @@ const refreshBtn = document.getElementById('refreshBtn');
 const autoRefreshEl = document.getElementById('autoRefresh');
 const deleteHistoryBtn = document.getElementById('deleteHistoryBtn');
 const verifyAuditBtn = document.getElementById('verifyAuditBtn');
+const auditVerifyStatus = document.getElementById('auditVerifyStatus');
+const alertsStatusBadge = document.getElementById('alertsStatusBadge');
+const processInspectBox = document.getElementById('processInspectBox');
 const statusBanner = document.getElementById('statusBanner');
 const connBadge = document.getElementById('connBadge');
 const lastUpdatedEl = document.getElementById('lastUpdated');
@@ -24,6 +27,9 @@ let autoTimer = null;
 let refreshInFlight = false;
 let activeController = null;
 let dialogResolve = null;
+let latestSystemTotalRAM = 0;
+let latestAlertsList = [];
+let selectedInspectPID = null;
 
 async function api(path, opts = {}) {
   const token = tokEl.value.trim();
@@ -108,6 +114,61 @@ function primaryMemoryBytes(proc) {
   }
 }
 
+function inspectProcess(proc) {
+  if (!proc) {
+    selectedInspectPID = null;
+    processInspectBox.classList.add('hidden');
+    processInspectBox.innerHTML = '';
+    return;
+  }
+  const id = proc.identity || {};
+  selectedInspectPID = id.pid ?? null;
+  const m = proc.memory || {};
+  const prim = primaryMemoryBytes(proc);
+  const sharePct = latestSystemTotalRAM > 0 ? ((prim / latestSystemTotalRAM) * 100).toFixed(1) + '%' : '--';
+  const cpu = typeof proc.cpu_percent === 'number' && Number.isFinite(proc.cpu_percent) ? proc.cpu_percent.toFixed(1) + '%' : '--';
+  const activeAlert = (latestAlertsList || []).find(a => a.signal?.process?.pid === id.pid);
+
+  let statusNote = 'Steady / No anomaly alert active. High static memory alone does not indicate a leak without sustained monotonic growth above baseline.';
+  let statusBadge = '<span class="badge badge-ok">&#10003; Normal / No Active Alert</span>';
+  if (activeAlert) {
+    statusBadge = '<span class="badge badge-danger">&#9679; Active Anomaly Alert</span>';
+    statusNote = esc(activeAlert.recommendation?.why_considered_unusual || activeAlert.recommendation?.what_happened || 'Sustained anomaly detected.');
+  }
+
+  let uptimeText = '--';
+  if (id.start_time && !String(id.start_time).startsWith('0001-')) {
+    const started = new Date(id.start_time);
+    if (!Number.isNaN(started.getTime())) {
+      const mins = Math.max(0, Math.round((Date.now() - started.getTime()) / 60000));
+      uptimeText = mins >= 60 ? Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm' : mins + 'm';
+    }
+  }
+
+  processInspectBox.classList.remove('hidden');
+  processInspectBox.innerHTML = `
+    <div class="inspect-head">
+      <div>
+        <strong>Memory Breakdown: ${esc(id.name || id.app_key)} (PID ${esc(id.pid)}, PPID ${esc(id.ppid)})</strong>
+        ${statusBadge}
+      </div>
+      <button id="closeInspectBtn" type="button" class="secondary icon-btn">Close</button>
+    </div>
+    <div class="inspect-grid">
+      <div class="inspect-stat"><div class="muted">Primary (${esc(m.primary_kind || '--')})</div><strong>${esc(fmtMiB(prim))}</strong> (${esc(sharePct)} of RAM)</div>
+      <div class="inspect-stat"><div class="muted">Working Set (OS)</div><strong>${m.working_set_bytes != null ? esc(fmtMiB(m.working_set_bytes)) : '--'}</strong></div>
+      <div class="inspect-stat"><div class="muted">Private Bytes (OS)</div><strong>${m.private_bytes != null ? esc(fmtMiB(m.private_bytes)) : '--'}</strong></div>
+      <div class="inspect-stat"><div class="muted">RSS / VMS (OS)</div><strong>${m.rss_bytes != null ? esc(fmtMiB(m.rss_bytes)) : '--'} / ${m.vms_bytes != null ? esc(fmtMiB(m.vms_bytes)) : '--'}</strong></div>
+      <div class="inspect-stat"><div class="muted">CPU / Uptime</div><strong>${esc(cpu)} / ${esc(uptimeText)}</strong></div>
+    </div>
+    <div class="muted"><strong>Why this memory is reported:</strong> ${statusNote} Note: OS counters show how much memory is allocated, not internal heap call sites.</div>
+  `;
+  const closeBtn = document.getElementById('closeInspectBtn');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => inspectProcess(null));
+  }
+}
+
 function renderProcessesTable(procs) {
   const box = document.getElementById('processesBox');
   const countBadge = document.getElementById('procTableCount');
@@ -117,7 +178,7 @@ function renderProcessesTable(procs) {
     box.innerHTML = '<span class="muted">No process telemetry in latest snapshot.</span>';
     return;
   }
-  const rows = list.map(p => {
+  const rows = list.map((p, idx) => {
     const id = p.identity || {};
     const m = p.memory || {};
     const prim = primaryMemoryBytes(p);
@@ -130,6 +191,7 @@ function renderProcessesTable(procs) {
       <td class="num">${m.working_set_bytes != null ? esc(fmtMiB(m.working_set_bytes)) : '--'}</td>
       <td class="num">${m.rss_bytes != null ? esc(fmtMiB(m.rss_bytes)) : '--'}</td>
       <td class="num">${esc(cpu)}</td>
+      <td><button type="button" class="secondary icon-btn inspect-proc-btn" data-idx="${idx}">Check Why</button></td>
     </tr>`;
   }).join('');
 
@@ -143,10 +205,24 @@ function renderProcessesTable(procs) {
         <th class="num">Working Set</th>
         <th class="num">RSS</th>
         <th class="num">CPU</th>
+        <th>Details</th>
       </tr>
     </thead>
     <tbody>${rows}</tbody>
   </table>`;
+
+  box.querySelectorAll('.inspect-proc-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-idx'));
+      inspectProcess(list[idx]);
+    });
+  });
+  if (selectedInspectPID != null) {
+    const match = list.find(p => p.identity?.pid === selectedInspectPID);
+    if (match) {
+      inspectProcess(match);
+    }
+  }
 }
 
 function resetSnapshotKPIs() {
@@ -170,6 +246,10 @@ function resetAllPanels(placeholderMsg = '--') {
   document.getElementById('alertCount').textContent = 'Active Alerts: --';
   document.getElementById('predEval').textContent = '--';
   document.getElementById('predErrDetail').textContent = 'Mean abs err: --';
+  alertsStatusBadge.textContent = 'Status: --';
+  alertsStatusBadge.className = 'badge';
+  auditVerifyStatus.className = 'badge hidden';
+  inspectProcess(null);
   resetSnapshotKPIs();
   document.getElementById('processesBox').textContent = placeholderMsg;
   document.getElementById('alertsBox').textContent = placeholderMsg;
@@ -325,6 +405,7 @@ async function refreshAll(preserveBanner = false) {
 
     if (snap && snap.system && snap.system.memory) {
       const m = snap.system.memory;
+      latestSystemTotalRAM = typeof m.total_ram_bytes === 'number' ? m.total_ram_bytes : 0;
       const pctNum = typeof m.memory_pressure_percent === 'number' ? m.memory_pressure_percent : 0;
       const cpuNum = typeof snap.system.cpu_usage_percent === 'number' ? snap.system.cpu_usage_percent : 0;
       document.getElementById('ramPct').textContent = pctNum.toFixed(1) + '%';
@@ -334,18 +415,28 @@ async function refreshAll(preserveBanner = false) {
       document.getElementById('procCount').textContent = String((snap.processes || []).length);
       updateMeter(document.getElementById('ramBar'), pctNum);
       updateMeter(document.getElementById('cpuBar'), cpuNum);
-      renderProcessesTable(snap.processes || []);
     } else {
+      latestSystemTotalRAM = 0;
       resetSnapshotKPIs();
       document.getElementById('processesBox').textContent = 'Waiting for first snapshot...';
     }
 
     const alertsBox = document.getElementById('alertsBox');
     const alertList = alerts.items || [];
+    latestAlertsList = alertList;
+    if (snap && snap.system && snap.system.memory) {
+      renderProcessesTable(snap.processes || []);
+    }
     document.getElementById('alertCount').textContent = 'Active Alerts: ' + alertList.length;
-    alertsBox.innerHTML = alertList.length === 0
-      ? '<span class="muted">No active memory anomalies detected.</span>'
-      : '';
+    if (alertList.length === 0) {
+      alertsStatusBadge.innerHTML = '&#10003; Healthy (0 Alerts)';
+      alertsStatusBadge.className = 'badge badge-ok';
+      alertsBox.innerHTML = '<span class="badge badge-ok">&#10003; Healthy</span> <span class="muted">No active memory anomalies detected.</span>';
+    } else {
+      alertsStatusBadge.innerHTML = '&#9679; ' + alertList.length + ' Active Alert(s)';
+      alertsStatusBadge.className = 'badge badge-danger';
+      alertsBox.innerHTML = '';
+    }
     alertList.forEach(a => {
       const row = document.createElement('div');
       row.className = 'item';
@@ -383,7 +474,7 @@ async function refreshAll(preserveBanner = false) {
     const approvalsBox = document.getElementById('approvalsBox');
     const propList = approvals.items || [];
     approvalsBox.innerHTML = propList.length === 0
-      ? '<span class="muted">No pending or approved proposals.</span>'
+      ? '<span class="muted">No pending or approved proposals. When an anomaly suggests a diagnostic or restart action, it appears here for Approve &rarr; Execute.</span>'
       : '';
     propList.forEach(p => {
       const status = p.status || 'pending';
@@ -489,16 +580,27 @@ autoRefreshEl.addEventListener('change', () => {
 refreshBtn.addEventListener('click', () => refreshAll(false));
 
 verifyAuditBtn.addEventListener('click', async () => {
+  verifyAuditBtn.disabled = true;
+  auditVerifyStatus.textContent = 'Checking...';
+  auditVerifyStatus.className = 'badge badge-warn';
   try {
     setBanner('Verifying audit hash chain...', false);
     const res = await api('/api/v1/audit/verify');
     if (res.valid) {
+      auditVerifyStatus.innerHTML = '&#10003; Chain Verified';
+      auditVerifyStatus.className = 'badge badge-ok';
       setBanner('Audit log SHA-256 hash chain verified intact.', false);
     } else {
+      auditVerifyStatus.innerHTML = '&#10007; Integrity Failed';
+      auditVerifyStatus.className = 'badge badge-danger';
       setBanner('Audit integrity check failed.', true);
     }
   } catch (err) {
+    auditVerifyStatus.innerHTML = '&#10007; Verify Error';
+    auditVerifyStatus.className = 'badge badge-danger';
     setBanner(friendlyErrorMessage(err), true);
+  } finally {
+    verifyAuditBtn.disabled = false;
   }
 });
 

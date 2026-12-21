@@ -103,12 +103,16 @@
         <span id="procTableCount" class="badge">0 shown</span>
       </div>
       <div id="processesBox" class="table-wrap muted">Paste your bearer token from <code>data/api.token</code> and click Connect &amp; Refresh.</div>
+      <div id="processInspectBox" class="inspect-panel hidden" aria-live="polite"></div>
     </section>
 
     <div class="two-col">
       <section class="card" aria-labelledby="alertsHeading">
         <div class="section-header">
-          <h2 id="alertsHeading">Active Alerts &amp; Recommendations</h2>
+          <div class="header-with-status">
+            <h2 id="alertsHeading">Active Alerts &amp; Recommendations</h2>
+            <span id="alertsStatusBadge" class="badge">Status: --</span>
+          </div>
           <button id="deleteHistoryBtn" type="button" class="danger" disabled>Delete History</button>
         </div>
         <div id="alertsBox" class="muted">Waiting for connection.</div>
@@ -116,7 +120,10 @@
 
       <section class="card" aria-labelledby="approvalsHeading">
         <div class="section-header">
-          <h2 id="approvalsHeading">User Approvals (Pending &amp; Approved)</h2>
+          <div>
+            <h2 id="approvalsHeading">User Approvals (Pending &amp; Approved)</h2>
+            <p class="muted section-sub">Human-in-the-loop gate: proposed actions require Approve &rarr; Execute here</p>
+          </div>
         </div>
         <div id="approvalsBox" class="muted">Waiting for connection.</div>
       </section>
@@ -124,7 +131,10 @@
 
     <section class="card" aria-labelledby="auditHeading">
       <div class="section-header">
-        <h2 id="auditHeading">Recent Audit Log</h2>
+        <div class="header-with-status">
+          <h2 id="auditHeading">Recent Audit Log</h2>
+          <span id="auditVerifyStatus" class="badge hidden"></span>
+        </div>
         <button id="verifyAuditBtn" type="button" class="secondary" disabled>Verify Chain Integrity</button>
       </div>
       <div id="auditBox" class="muted">Waiting for connection.</div>

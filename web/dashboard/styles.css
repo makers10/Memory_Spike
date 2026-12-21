@@ -150,10 +150,11 @@ label { font-size: 0.82rem; color: var(--muted); }
 .kpi-card { margin-bottom: 0; }
 
 .kpi-label {
-  font-size: 0.8rem;
+  font-size: 0.82rem;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--muted);
+  color: var(--text);
 }
 .metric-val { font-size: 1.6rem; font-weight: 700; margin: 6px 0 8px; }
 .muted { color: var(--muted); font-size: 0.84rem; }
@@ -231,6 +232,39 @@ button.icon-btn {
   margin-bottom: 12px;
 }
 
+.header-with-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.inspect-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--card-alt);
+}
+.inspect-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.inspect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.inspect-stat {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+}
 .table-wrap { overflow-x: auto; }
 table {
   width: 100%;
