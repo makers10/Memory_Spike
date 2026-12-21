@@ -213,7 +213,14 @@ button:hover:not(:disabled) { filter: brightness(1.1); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.secondary { background: var(--card-alt); border-color: var(--border); }
 button.danger { background: #991b1b; border-color: #ef4444; }
-button.icon-btn { padding: 7px 9px; font-size: 0.78rem; }
+button.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 9px;
+  min-width: 34px;
+  min-height: 32px;
+}
 
 .section-header {
   display: flex;

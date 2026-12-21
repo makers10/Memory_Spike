@@ -1,5 +1,7 @@
 const tokEl = document.getElementById('token');
 const toggleTokenBtn = document.getElementById('toggleTokenBtn');
+const eyeIcon = document.getElementById('eyeIcon');
+const eyeOffIcon = document.getElementById('eyeOffIcon');
 const refreshBtn = document.getElementById('refreshBtn');
 const autoRefreshEl = document.getElementById('autoRefresh');
 const deleteHistoryBtn = document.getElementById('deleteHistoryBtn');
@@ -456,10 +458,14 @@ async function refreshAll(preserveBanner = false) {
 }
 
 toggleTokenBtn.addEventListener('click', () => {
-  const hidden = tokEl.type === 'password';
-  tokEl.type = hidden ? 'text' : 'password';
-  toggleTokenBtn.textContent = hidden ? 'Hide' : 'Show';
-  toggleTokenBtn.setAttribute('aria-label', hidden ? 'Hide bearer token' : 'Show bearer token');
+  const show = tokEl.type === 'password';
+  tokEl.type = show ? 'text' : 'password';
+  eyeIcon.classList.toggle('hidden', show);
+  eyeOffIcon.classList.toggle('hidden', !show);
+  const label = show ? 'Hide bearer token' : 'Show bearer token';
+  toggleTokenBtn.setAttribute('aria-label', label);
+  toggleTokenBtn.setAttribute('aria-pressed', String(show));
+  toggleTokenBtn.title = label;
 });
 
 tokEl.addEventListener('keydown', e => {
